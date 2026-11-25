@@ -9,6 +9,8 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +21,68 @@ import (
 	"github.com/tam-nguyen-3/mini-kafka/internal/controller"
 	"github.com/tam-nguyen-3/mini-kafka/internal/protocol"
 )
+
+func TestPersistentHTTPRecoveryAndAssignmentFailure(t *testing.T) {
+	dir := t.TempDir()
+	open := func() *broker.Broker {
+		t.Helper()
+		b, err := broker.NewPersistentWithClock(1, dir, time.Now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := b.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		return b
+	}
+	b := open()
+	s := httptest.NewServer(NewBrokerServer(b))
+	t.Cleanup(s.Close)
+	c := brokerClient(t, 0)
+	target := broker.BrokerInfo{ID: 1, Addr: s.URL}
+	tp := broker.TopicPartition{Topic: "orders"}
+	ctx := context.Background()
+	if err := c.AssignPartition(ctx, target, tp); err != nil {
+		t.Fatal(err)
+	}
+	if offset, err := c.Produce(ctx, target, tp, "k", "survives"); err != nil || offset != 0 {
+		t.Fatalf("produce = %d %v", offset, err)
+	}
+	s.Close()
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b = open()
+	s = httptest.NewServer(NewBrokerServer(b))
+	t.Cleanup(s.Close)
+	target.Addr = s.URL
+	// Startup discovery makes fetch work without another assignment request.
+	got, err := c.Fetch(ctx, target, tp, 0, 10)
+	if err != nil || got.LogEndOffset != 1 || len(got.Records) != 1 || got.Records[0].Value != "survives" {
+		t.Fatalf("HTTP recovery = %+v %v", got, err)
+	}
+	if offset, err := c.Produce(ctx, target, tp, "k", "next"); err != nil || offset != 1 {
+		t.Fatalf("continued offset = %d %v", offset, err)
+	}
+	broken := broker.TopicPartition{Topic: "broken"}
+	path := filepath.Join(dir, "broker-1", "v1.mjzg623fny", "0.log")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("corrupt\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	err = c.AssignPartition(ctx, target, broken)
+	var remote *RemoteError
+	if !errors.Is(err, broker.ErrStorage) || !errors.As(err, &remote) || remote.Code != protocol.CodeStorageError || remote.StatusCode != 500 {
+		t.Fatalf("storage error not propagated: %v", err)
+	}
+	if state, err := c.State(ctx, target); err != nil || len(state) != 1 {
+		t.Fatalf("failed assignment was published: %+v %v", state, err)
+	}
+}
 
 func brokerClient(t *testing.T, timeout time.Duration) *HTTPBrokerClient {
 	t.Helper()
@@ -134,7 +198,9 @@ func TestHTTPDomainErrors(t *testing.T) {
 	bc := brokerClient(t, 0)
 	b := &broker.Broker{}
 	tp := broker.TopicPartition{Topic: "t"}
-	b.AssignPartition(tp)
+	if err := b.AssignPartition(tp); err != nil {
+		t.Fatal(err)
+	}
 	bs := httptest.NewServer(NewBrokerServer(b))
 	defer bs.Close()
 	target := broker.BrokerInfo{Addr: bs.URL}
@@ -407,7 +473,9 @@ func TestDroppedProduceResponseDoesNotRetry(t *testing.T) {
 	var calls atomic.Int32
 	b := &broker.Broker{}
 	tp := broker.TopicPartition{Topic: "t"}
-	b.AssignPartition(tp)
+	if err := b.AssignPartition(tp); err != nil {
+		t.Fatal(err)
+	}
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		var req protocol.ProduceRequest

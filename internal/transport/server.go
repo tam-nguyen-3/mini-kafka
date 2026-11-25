@@ -126,7 +126,10 @@ func NewBrokerServerWithLogger(b *broker.Broker, logger *slog.Logger) http.Handl
 				writeError(w, err)
 				return
 			}
-			b.AssignPartition(req)
+			if err := b.AssignPartition(req); err != nil {
+				writeError(w, err)
+				return
+			}
 			writeJSON(w, 200, protocol.EmptyResponse{})
 		}},
 		"/produce": {"POST", func(w http.ResponseWriter, r *http.Request) {

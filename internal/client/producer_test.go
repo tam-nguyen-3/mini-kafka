@@ -554,7 +554,9 @@ func TestProducerRetryKeepsPartitionGate(t *testing.T) {
 func TestProducerConcurrentOffsets(t *testing.T) {
 	b := &broker.Broker{}
 	tp := broker.TopicPartition{Topic: "t"}
-	b.AssignPartition(tp)
+	if err := b.AssignPartition(tp); err != nil {
+		t.Fatal(err)
+	}
 	var calls atomic.Int32
 	p := newProducer(t, metadataFunc(func(context.Context) (broker.ClusterMetadata, error) {
 		calls.Add(1)

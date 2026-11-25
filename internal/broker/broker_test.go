@@ -10,18 +10,26 @@ import (
 func TestAssignPartitionPreservesRecords(t *testing.T) {
 	var b Broker
 	tp := TopicPartition{Topic: "orders", Partition: 0}
-	b.AssignPartition(tp)
+	if err := b.AssignPartition(tp); err != nil {
+		t.Fatal(err)
+	}
 	p := b.partitions[tp]
 	if p == nil || p.ID != tp.Partition {
 		t.Fatalf("assigned partition = %+v", p)
 	}
-	p.Append("key", "value")
-	b.AssignPartition(tp)
+	if _, err := p.Append("key", "value"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.AssignPartition(tp); err != nil {
+		t.Fatal(err)
+	}
 	if b.partitions[tp] != p || p.Log.Len() != 1 {
 		t.Fatal("repeated assignment replaced storage or lost records")
 	}
 	other := TopicPartition{Topic: "payments", Partition: 0}
-	b.AssignPartition(other)
+	if err := b.AssignPartition(other); err != nil {
+		t.Fatal(err)
+	}
 	if b.partitions[other] == p || b.partitions[other].Log.Len() != 0 {
 		t.Fatal("different topics share partition storage")
 	}
@@ -35,7 +43,10 @@ func TestAssignPartitionConcurrent(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for id := range 4 {
-				b.AssignPartition(TopicPartition{Topic: "orders", Partition: id})
+				if err := b.AssignPartition(TopicPartition{Topic: "orders", Partition: id}); err != nil {
+					t.Error(err)
+					return
+				}
 			}
 		}()
 	}
@@ -48,7 +59,9 @@ func TestAssignPartitionConcurrent(t *testing.T) {
 func TestBrokerProduceFetch(t *testing.T) {
 	var b Broker
 	tp := TopicPartition{Topic: "orders", Partition: 0}
-	b.AssignPartition(tp)
+	if err := b.AssignPartition(tp); err != nil {
+		t.Fatal(err)
+	}
 	for i, value := range []string{"first", "second", "third"} {
 		offset, err := b.Produce(tp, "key", value)
 		if err != nil || offset != int64(i) {
@@ -88,8 +101,12 @@ func TestBrokerOwnershipAndIsolation(t *testing.T) {
 	var a, b, empty Broker
 	tp0 := TopicPartition{Topic: "orders", Partition: 0}
 	tp1 := TopicPartition{Topic: "orders", Partition: 1}
-	a.AssignPartition(tp0)
-	b.AssignPartition(tp1)
+	if err := a.AssignPartition(tp0); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.AssignPartition(tp1); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		broker *Broker
 		tp     TopicPartition
@@ -101,7 +118,9 @@ func TestBrokerOwnershipAndIsolation(t *testing.T) {
 			t.Fatalf("Fetch ownership error = %v", err)
 		}
 	}
-	b.AssignPartition(tp0)
+	if err := b.AssignPartition(tp0); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := a.Produce(tp0, "key", "only a"); err != nil {
 		t.Fatal(err)
 	}
@@ -117,7 +136,9 @@ func TestBrokerOwnershipAndIsolation(t *testing.T) {
 func TestBrokerConcurrentProduceFetchAndAssign(t *testing.T) {
 	var b Broker
 	tp := TopicPartition{Topic: "orders", Partition: 0}
-	b.AssignPartition(tp)
+	if err := b.AssignPartition(tp); err != nil {
+		t.Fatal(err)
+	}
 	const count = 100
 	offsets := make(chan int64, count)
 	var wg sync.WaitGroup
@@ -125,7 +146,10 @@ func TestBrokerConcurrentProduceFetchAndAssign(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			b.AssignPartition(tp)
+			if err := b.AssignPartition(tp); err != nil {
+				t.Error(err)
+				return
+			}
 			offset, err := b.Produce(tp, "key", "value")
 			if err != nil {
 				t.Error(err)
@@ -168,7 +192,9 @@ func TestBrokerState(t *testing.T) {
 		{Topic: "orders", Partition: 10},
 		{Topic: "orders", Partition: 2},
 	} {
-		b.AssignPartition(tp)
+		if err := b.AssignPartition(tp); err != nil {
+			t.Fatal(err)
+		}
 	}
 	tp := TopicPartition{Topic: "orders", Partition: 2}
 	for range 3 {
@@ -198,7 +224,9 @@ func TestBrokerState(t *testing.T) {
 		t.Fatalf("State did not preserve isolation or reflect append: %+v", next)
 	}
 	var other Broker
-	other.AssignPartition(tp)
+	if err := other.AssignPartition(tp); err != nil {
+		t.Fatal(err)
+	}
 	if got := other.State(); len(got) != 1 || got[0].LogEndOffset != 0 {
 		t.Fatalf("other broker State = %+v", got)
 	}
@@ -213,7 +241,10 @@ func TestBrokerStateConcurrent(t *testing.T) {
 		defer wg.Done()
 		for id := range count {
 			tp := TopicPartition{Topic: "orders", Partition: id}
-			b.AssignPartition(tp)
+			if err := b.AssignPartition(tp); err != nil {
+				t.Error(err)
+				return
+			}
 			if _, err := b.Produce(tp, "key", "value"); err != nil {
 				t.Error(err)
 			}

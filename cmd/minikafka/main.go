@@ -99,7 +99,8 @@ Commands:
   dump --broker ID
 Network commands accept --timeout 5s; clients and brokers accept --controller localhost:9090.
 Use COMMAND --help for flags. Offsets order records only within a partition.
-All data and consumer positions are in memory; restarting loses them.
+Brokers persist records in ./data by default; --data-dir changes it and --in-memory disables disk storage.
+Controller metadata and consumer positions remain in memory.
 `
 
 func run(ctx context.Context, args []string, in io.Reader, stdout, stderr io.Writer) int {
@@ -222,6 +223,8 @@ type options struct {
 	follow                                    bool
 	clockOffset, clockStep                    time.Duration
 	timestamps                                bool
+	dataDir                                   string
+	inMemory                                  bool
 }
 
 func dispatch(ctx context.Context, args []string, in io.Reader, out, diag *output) error {
@@ -279,6 +282,8 @@ func dispatch(ctx context.Context, args []string, in io.Reader, out, diag *outpu
 	case "controller":
 		fs.StringVar(&o.listen, "listen", ":9090", "listener bind address")
 	case "broker":
+		fs.StringVar(&o.dataDir, "data-dir", "./data", "persistent broker data directory")
+		fs.BoolVar(&o.inMemory, "in-memory", false, "use temporary memory storage instead of disk")
 		fs.DurationVar(&o.clockOffset, "clock-offset", 0, "simulation: shift record timestamps only")
 		fs.DurationVar(&o.clockStep, "clock-step", 0, "simulation: nonzero fixed step per record, possibly negative")
 		fs.IntVar(&o.id, "id", 0, "required broker ID (any integer)")
@@ -322,6 +327,14 @@ func dispatch(ctx context.Context, args []string, in io.Reader, out, diag *outpu
 		}
 		if command == "broker" && (!visited(fs, "id") || o.advertise == "") {
 			return invalid("broker requires --id, --listen, and --advertise")
+		}
+		if command == "broker" {
+			if o.inMemory && visited(fs, "data-dir") {
+				return invalid("--in-memory and --data-dir cannot be used together")
+			}
+			if !o.inMemory && strings.TrimSpace(o.dataDir) == "" {
+				return invalid("--data-dir must not be blank")
+			}
 		}
 		return serve(ctx, command, o, diag)
 	case "topic create":
@@ -393,10 +406,10 @@ func produce(ctx context.Context, command, topic string, o options, hasValue boo
 	send := func(key, value string) error {
 		partition, offset, err := p.Send(ctx, topic, key, value)
 		if err != nil {
-			// A structured server rejection establishes failure. Other failures after
-			// partition selection may conceal an append, including malformed replies.
+			// Storage failures can leave a complete record on disk despite returning
+			// an error. Preserve that uncertainty even for a structured response.
 			var remote *transport.RemoteError
-			if partition >= 0 && !errors.As(err, &remote) {
+			if partition >= 0 && (!errors.As(err, &remote) || errors.Is(err, broker.ErrStorage)) {
 				return uncertainProduce{fmt.Errorf("produce %q partition %d: %w; outcome may be unknown; no automatic retry (an explicit retry may duplicate)", topic, partition, err)}
 			}
 			return err

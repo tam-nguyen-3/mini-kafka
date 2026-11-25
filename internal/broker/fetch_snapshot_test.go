@@ -10,7 +10,9 @@ import (
 func TestFetchSnapshot(t *testing.T) {
 	b := &Broker{}
 	tp := TopicPartition{Topic: "events", Partition: 0}
-	b.AssignPartition(tp)
+	if err := b.AssignPartition(tp); err != nil {
+		t.Fatal(err)
+	}
 	for i := 0; i < 3; i++ {
 		if _, err := b.Produce(tp, "k", "v"); err != nil {
 			t.Fatal(err)
@@ -51,7 +53,10 @@ func TestFetchSnapshotConcurrentAppend(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 3000; i++ {
-			log.Append("", "v")
+			if _, err := log.Append("", "v"); err != nil {
+				t.Error(err)
+				return
+			}
 		}
 	}()
 	defer wg.Wait()

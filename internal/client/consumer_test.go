@@ -52,7 +52,9 @@ func localConsumer(t *testing.T, topics map[string]int, counts map[broker.TopicP
 	for topic, n := range topics {
 		for i := 0; i < n; i++ {
 			tp := broker.TopicPartition{Topic: topic, Partition: i}
-			b.AssignPartition(tp)
+			if err := b.AssignPartition(tp); err != nil {
+				t.Fatal(err)
+			}
 			for j := 0; j < counts[tp]; j++ {
 				if _, err := b.Produce(tp, "k", fmt.Sprintf("%s/%d", tp, j)); err != nil {
 					t.Fatal(err)
@@ -820,7 +822,9 @@ func TestConsumerBrokerRestartRequiresExplicitSeek(t *testing.T) {
 	ctx := context.Background()
 	tp := broker.TopicPartition{Topic: "t"}
 	store := &broker.Broker{}
-	store.AssignPartition(tp)
+	if err := store.AssignPartition(tp); err != nil {
+		t.Fatal(err)
+	}
 	for i := 0; i < 3; i++ {
 		if _, err := store.Produce(tp, "", "old"); err != nil {
 			t.Fatal(err)
@@ -835,7 +839,9 @@ func TestConsumerBrokerRestartRequiresExplicitSeek(t *testing.T) {
 	}
 	// Simulate the same owner restarting with empty in-memory storage.
 	store = &broker.Broker{}
-	store.AssignPartition(tp)
+	if err := store.AssignPartition(tp); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := store.Produce(tp, "", "new after restart"); err != nil {
 		t.Fatal(err)
 	}

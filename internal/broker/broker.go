@@ -21,6 +21,9 @@ type Broker struct {
 	mu         sync.RWMutex
 	partitions map[TopicPartition]*Partition
 	now        func() time.Time
+	dataDir    string // broker-specific directory; empty selects memory mode
+	closed     bool
+	closeErr   error
 }
 
 // NewWithClock supplies observational record timestamps for clock experiments.
@@ -36,32 +39,74 @@ func NewWithClock(id BrokerID, now func() time.Time) (*Broker, error) {
 
 // AssignPartition creates local storage if tp is not already hosted.
 // Repeated assignments preserve existing records. It is safe for concurrent use.
-func (b *Broker) AssignPartition(tp TopicPartition) {
+// Persistent storage must open successfully before the partition is published.
+func (b *Broker) AssignPartition(tp TopicPartition) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.closed {
+		return ErrClosed
+	}
 
 	if b.partitions == nil {
 		b.partitions = make(map[TopicPartition]*Partition)
 	}
 	if _, exists := b.partitions[tp]; exists {
-		return
+		return nil
 	}
 	partition := NewPartition(tp.Partition)
+	if b.dataDir != "" {
+		path, err := b.partitionPath(tp)
+		if err != nil {
+			return err
+		}
+		partition, err = OpenPartition(tp.Partition, path)
+		if err != nil {
+			return err
+		}
+	}
 	partition.Log.now = b.now
 	b.partitions[tp] = partition
+	return nil
+}
+
+// Close rejects new writes and assignments and closes every partition. Reads
+// retain their cached records. Lock order is always broker before partition log.
+// Repeated calls return the original aggregate result. Errors from logs closed
+// directly before this call must be handled by the caller that closed them.
+func (b *Broker) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.closed {
+		b.closed = true
+		var failures []error
+		for tp, p := range b.partitions {
+			if err := p.Close(); err != nil {
+				failures = append(failures, fmt.Errorf("close %s: %w", tp, err))
+			}
+		}
+		b.closeErr = errors.Join(failures...)
+	}
+	return b.closeErr
 }
 
 // Produce appends to a hosted partition and returns its assigned offset.
 // It returns an error wrapping ErrUnknownTopicOrPartition if tp is not hosted.
+// Storage and lifecycle failures propagate from the partition's log.
 func (b *Broker) Produce(tp TopicPartition, key, value string) (int64, error) {
 	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed {
+		return 0, ErrClosed
+	}
 	p, exists := b.partitions[tp]
-	b.mu.RUnlock()
 	if !exists {
 		return 0, fmt.Errorf("%w: %s", ErrUnknownTopicOrPartition, tp)
 	}
 
-	record := p.Append(key, value)
+	record, err := p.Append(key, value)
+	if err != nil {
+		return 0, fmt.Errorf("produce %s: %w", tp, err)
+	}
 	return record.Offset, nil
 }
 

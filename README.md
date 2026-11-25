@@ -2,7 +2,7 @@
 
 A from-scratch Go project for learning distributed messaging. Mini-Kafka splits topics into ordered partitions stored by independent broker processes. A controller manages partition ownership; producers and consumers communicate directly with the owning brokers over HTTP/JSON.
 
-**Current status:** distribution and partition ordering are implemented, with CLI inspection and repeatable failure experiments. Storage is in memory. Replication, automatic failover, disk persistence, and consumer groups are planned. This project uses its own protocol and is not compatible with Apache Kafka clients.
+**Current status:** distribution, partition ordering, and disk persistence are implemented, with CLI inspection and repeatable failure experiments. Brokers persist records by default and recover their local partitions at startup. Replication, automatic failover, and consumer groups are planned. This project uses its own protocol and is not compatible with Apache Kafka clients.
 
 ## Requirements
 
@@ -20,7 +20,7 @@ From the repository root:
 ./scripts/demo.sh
 ```
 
-The script builds temporary binaries and launches one controller and three broker **OS processes**, each on its own port. A Go experiment runner injects faults through local HTTP proxies, checks the results, and shuts down its child processes on completion or interruption. Ports are selected automatically.
+The script builds temporary binaries and launches one controller and three broker **OS processes**, each on its own port. The demo explicitly uses `--in-memory` to demonstrate data loss after a broker crash. A Go experiment runner injects faults through local HTTP proxies, checks the results, and shuts down its child processes on completion or interruption. Ports are selected automatically.
 
 Watch the printed process IDs, partition ownership tables, record offsets, and assertions. Expected failed requests are part of the experiment. A successful run ends with:
 
@@ -70,7 +70,7 @@ In a **fifth terminal**, create a topic after all brokers are ready:
 /tmp/minikafka describe --controller 127.0.0.1:9090
 ```
 
-Broker 1 should own partitions 0 and 3, broker 2 partitions 1 and 4, and broker 3 partitions 2 and 5. Each initially has a log-end offset (LEO) of 0: the offset of its next append.
+Broker 1 should own partitions 0 and 3, broker 2 partitions 1 and 4, and broker 3 partitions 2 and 5. With a fresh data directory, each initially has a log-end offset (LEO) of 0: the offset of its next append.
 
 Produce two records with the same key and read them back:
 
@@ -99,9 +99,32 @@ To watch new records as they arrive:
 /tmp/minikafka consume orders --follow --from 0 --controller 127.0.0.1:9090
 ```
 
-Produce another record from a separate client terminal. Stop the consumer and each server with Ctrl-C. **Restarting a broker loses its records and assignments.** Re-registration alone does not restore them; use the automated demo to see explicit reassignment and consumer reset.
+Produce another record from a separate client terminal. Stop the consumer and each server with Ctrl-C. Restarting a persistent broker with the same ID, data directory, and advertised address restores its local partitions and records. The controller's metadata and consumer positions remain in memory; see the restart procedure below.
 
 Commands accept `--help`; network requests accept a positive `--timeout` (normally `5s`). One-shot consumption reads to each partition's independently captured startup LEO; it is not an atomic cluster-wide snapshot. A partial failure can print healthy records and still exit nonzero.
+
+## Disk storage and restart
+
+CLI brokers use `--data-dir ./data` by default, relative to the working directory. Set `--data-dir /path/to/storage` to choose a different root, or `--in-memory` for temporary storage. These two flags cannot be combined. In-process `Broker` zero values and `NewWithClock` still use memory; `NewPersistentWithClock` opens disk storage.
+
+Each partition owns one file:
+
+```text
+<data-dir>/broker-<id>/v1.<base32-topic>/<partition>.log
+data/broker-1/v1.n5zgizlsom/0.log  # topic "orders", partition 0
+```
+
+Topic directories use a `v1.` prefix followed by lowercase, unpadded Base32. Startup rejects directories from the earlier experimental Base64 layout and leaves their files intact. Keep one broker process per broker directory. Newly created directories have mode `0700` and files have mode `0600`.
+
+Files contain one JSON record per newline, including offset, timestamp, key, and value. Every append writes the complete record before publishing to the in-memory `records []Record` read cache and acknowledging success. Reads use this cache, and the LEO includes all successfully written records. An acknowledgment means the OS accepted the write; it does not confirm durable storage. Record flushing during normal operation and shutdown is left to the OS, with no per-append, background, or close-time sync. An OS crash or power failure can lose acknowledged records, and there is no application-controlled maximum loss window. Startup/recovery and new directory entries are still explicitly synced.
+
+At startup the broker discovers all saved local partitions, replays records into the cache, and resumes offsets before listening or registering. Empty partitions are recovered too. An unterminated final line is truncated and the repair synced. Malformed complete records, missing fields, nonsequential offsets, and invalid storage paths fail startup. Keep unrelated files outside the broker directory.
+
+If a broker alone restarts while its controller stays running, restart it with the same ID, data directory, and advertised address. Its existing partitions become available without reassignment. For example, stop broker 1 above and rerun its original command; `dump --broker 1` should show the saved records and new appends continue at the previous LEO.
+
+If the controller also restarts, register the same broker IDs and recreate the topics with their original partition counts after all brokers are ready. The controller rebuilds its round-robin ownership metadata; it does not discover topic ownership from disk. Changing the broker set can change placement. Consumer positions must be supplied again using `--from`.
+
+A failed or partial write leaves the cache unchanged and blocks further appends to that log until reopening. A complete record can nevertheless survive on disk, so a `storage_error` response from produce has an uncertain outcome. The CLI reports this and does not retry automatically; an explicit retry may duplicate a record. Delayed OS writeback errors may surface later and cannot reliably be reported through the original produce response. Orderly shutdown drains HTTP requests and closes partition files; closing a file does not guarantee pending writes have reached durable storage.
 
 ## Architecture and code map
 
@@ -118,7 +141,7 @@ Commands accept `--help`; network requests accept a positive `--timeout` (normal
           (metadata from the controller)
 ```
 
-Each broker owns a private in-memory log for each assigned partition. The controller handles metadata and assignment, not record traffic. Core broker, controller, and client logic depends on interfaces; HTTP adapters live in transport.
+Each broker owns a private append-only log for each assigned partition, backed by a `.log` file by default and an in-memory read cache. The controller handles metadata and assignment, not record traffic. Core broker, controller, and client logic depends on interfaces; HTTP adapters live in transport.
 
 | Location | Responsibility |
 | --- | --- |
@@ -154,9 +177,9 @@ The automated demo runs six scenarios:
 | Broker crash/restart | A real broker process receives `SIGKILL`; healthy partitions continue, and explicit restart/reassignment exposes lost data |
 | Clock disagreement | Simulated record clocks disagree or move backward while partition offsets remain ordered |
 
-The shell script launches the experiments; Go code injects network faults and controls process crashes. Clock simulation changes record timestamps, not the OS clock or timeout timers.
+The shell script launches the memory-mode experiments; Go code injects network faults and controls process crashes. Separate persistence tests verify record recovery after `SIGKILL` and orderly shutdown. A process crash leaves the OS page cache alive, so these tests do not simulate power loss. Clock simulation changes record timestamps, not the OS clock or timeout timers.
 
-The current system provides **failure isolation and recovery from temporary network faults**. It does not replicate data or automatically move a failed broker's partitions to another broker. Clearing a network fault allows subsequent requests to succeed; restarting an in-memory broker cannot recover its old records. The controller is also a single in-memory process.
+The current system provides **failure isolation, recovery from temporary network faults, and local disk persistence**. It does not replicate data or automatically move a failed broker's partitions to another broker. Clearing a network fault allows subsequent requests to succeed. A persistent broker recovers its saved records; an in-memory broker cannot. The controller is also a single in-memory process.
 
 Ordering exists only within a partition. There is no global record order, and timestamps do not establish one. Consumer positions are local and volatile; no groups or committed offsets exist yet. A lost response may hide a successful append, so retrying a produce manually can create duplicates. Exactly-once delivery is not promised.
 
@@ -183,6 +206,6 @@ Short mode skips subprocess scenarios but still needs local sockets for HTTP tes
 
 - [Technical breakdown](breakdown.md): concepts, implementation details, protocol, and source/test reading guide.
 - [Experiment guide](docs/demo.md): fault controls, expected observations, and recovery limitations.
-- [Project plan](PLAN.md): implementation status, decisions, and the schedule for replication/failover, disk persistence, and consumer groups.
+- [Project plan](PLAN.md): learning roadmap and later replication/failover and consumer-group work.
 - [Progress report](output/pdf/mini-kafka-progress-report.pdf) and [editable source](docs/progress-report.md): the October 31 checkpoint; the screen-recording link is pending.
 - [Diagram sources](docs/diagrams): editable Graphviz DOT diagrams; rendering is optional.

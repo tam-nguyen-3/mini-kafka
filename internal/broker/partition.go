@@ -12,9 +12,21 @@ func NewPartition(id int) *Partition {
 	}
 }
 
-func (p *Partition) Append(key, value string) Record {
+// OpenPartition opens or recovers the partition's persistent log.
+func OpenPartition(id int, path string) (*Partition, error) {
+	log, err := OpenLog(path)
+	if err != nil {
+		return nil, err
+	}
+	return &Partition{ID: id, Log: log}, nil
+}
+
+func (p *Partition) Append(key, value string) (Record, error) {
 	return p.Log.Append(key, value)
 }
+
+// Close releases the log. Only the first call can return a close error.
+func (p *Partition) Close() error { return p.Log.Close() }
 
 func (p *Partition) ReadFrom(offset int64, maxRecords int) ([]Record, error) {
 	return p.Log.ReadFrom(offset, maxRecords)

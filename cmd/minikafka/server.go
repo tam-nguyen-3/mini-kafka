@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -16,13 +17,14 @@ import (
 	"github.com/tam-nguyen-3/mini-kafka/internal/transport/dashboard"
 )
 
-func serve(ctx context.Context, command string, o options, diag *output) error {
+func serve(ctx context.Context, command string, o options, diag *output) (result error) {
 	bc, err := transport.NewHTTPBrokerClient(o.timeout)
 	if err != nil {
 		return err
 	}
 	var handler http.Handler
 	var mc *transport.HTTPControllerClient
+	var recovered int
 	logger := slog.New(slog.NewTextHandler(diag.w, nil))
 	if command == "dashboard" {
 		c, err := transport.NewHTTPControllerClient(o.controller, o.timeout)
@@ -50,10 +52,20 @@ func serve(ctx context.Context, command string, o options, diag *output) error {
 		if err != nil {
 			return usageError{err}
 		}
-		core, err := broker.NewWithClock(broker.BrokerID(o.id), recordClock(o.clockOffset, o.clockStep))
+		var core *broker.Broker
+		if o.inMemory {
+			core, err = broker.NewWithClock(broker.BrokerID(o.id), recordClock(o.clockOffset, o.clockStep))
+		} else {
+			o.dataDir, err = filepath.Abs(o.dataDir)
+			if err == nil {
+				core, err = broker.NewPersistentWithClock(broker.BrokerID(o.id), o.dataDir, recordClock(o.clockOffset, o.clockStep))
+			}
+		}
 		if err != nil {
 			return err
 		}
+		defer func() { result = errors.Join(result, core.Close()) }()
+		recovered = len(core.State())
 		handler = transport.NewBrokerServerWithLogger(core, logger)
 	}
 	if err := ctx.Err(); err != nil {
@@ -83,7 +95,11 @@ func serve(ctx context.Context, command string, o options, diag *output) error {
 			}
 			return errors.Join(fmt.Errorf("register broker: %w", err), closeErr, serveErr)
 		}
-		diag.printf("broker %d ready listen=%q advertise=%q; in-memory storage starts empty; restart requires explicit reassignment and loses records\n", o.id, listener.Addr().String(), o.advertise)
+		if o.inMemory {
+			diag.printf("broker %d ready listen=%q advertise=%q; storage=in-memory recovered=0; restart requires explicit reassignment and loses records\n", o.id, listener.Addr().String(), o.advertise)
+		} else {
+			diag.printf("broker %d ready listen=%q advertise=%q; storage=disk data-dir=%q recovered=%d\n", o.id, listener.Addr().String(), o.advertise, o.dataDir, recovered)
+		}
 	} else if command == "dashboard" {
 		diag.printf("dashboard ready http://%s; browser sessions are temporary; cluster=%s\n", listener.Addr().String(), o.controller)
 	} else {

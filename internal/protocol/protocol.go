@@ -68,6 +68,7 @@ const (
 	CodeDeadlineExceeded        ErrorCode = "deadline_exceeded"
 	CodeCanceled                ErrorCode = "canceled"
 	CodeInternal                ErrorCode = "internal_error"
+	CodeStorageError            ErrorCode = "storage_error"
 	CodeNotFound                ErrorCode = "not_found"
 	CodeMethodNotAllowed        ErrorCode = "method_not_allowed"
 	CodeBodyTooLarge            ErrorCode = "body_too_large"

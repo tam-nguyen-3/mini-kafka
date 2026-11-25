@@ -45,6 +45,7 @@ type errorMapping struct {
 }
 
 var errorMappings = []errorMapping{
+	{broker.ErrStorage, protocol.CodeStorageError, http.StatusInternalServerError},
 	{context.DeadlineExceeded, protocol.CodeDeadlineExceeded, http.StatusGatewayTimeout},
 	{context.Canceled, protocol.CodeCanceled, http.StatusRequestTimeout},
 	{broker.ErrUnknownTopicOrPartition, protocol.CodeUnknownTopicOrPartition, http.StatusNotFound},

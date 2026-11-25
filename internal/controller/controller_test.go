@@ -143,7 +143,9 @@ func TestPartialFailureRetryPreservesPlanAndRecords(t *testing.T) {
 	fail := true
 	c := newController(t, clientFunc(func(_ context.Context, target broker.BrokerInfo, tp broker.TopicPartition) error {
 		calls = append(calls, assignment{target: target, tp: tp})
-		brokers[target.ID].AssignPartition(tp)
+		if err := brokers[target.ID].AssignPartition(tp); err != nil {
+			return err
+		}
 		if fail && tp.Partition == 1 {
 			return lostResponse
 		}

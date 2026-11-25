@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +21,7 @@ import (
 
 	"github.com/tam-nguyen-3/mini-kafka/internal/broker"
 	"github.com/tam-nguyen-3/mini-kafka/internal/controller"
+	"github.com/tam-nguyen-3/mini-kafka/internal/protocol"
 	"github.com/tam-nguyen-3/mini-kafka/internal/transport"
 )
 
@@ -76,6 +80,8 @@ func TestUsage(t *testing.T) {
 		{[]string{"describe", "--timeout", "0s"}, 2}, {[]string{"dump"}, 2},
 		{[]string{"broker", "--listen", ":9091", "--advertise", "localhost:9091"}, 2},
 		{[]string{"broker", "--id", "0", "--listen", ":9091", "--advertise", ":9091"}, 2},
+		{[]string{"broker", "--id", "0", "--listen", ":9091", "--advertise", "localhost:9091", "--in-memory", "--data-dir", "./data"}, 2},
+		{[]string{"broker", "--id", "0", "--listen", ":9091", "--advertise", "localhost:9091", "--data-dir="}, 2},
 		{[]string{"describe", "extra"}, 2}, {[]string{"produce", "x", "--wat"}, 2},
 	}
 	for _, c := range cases {
@@ -88,6 +94,45 @@ func TestUsage(t *testing.T) {
 				t.Fatal(out)
 			}
 		})
+	}
+}
+
+func TestStorageProduceErrorIsUncertainAndNotRetried(t *testing.T) {
+	c := newCluster(t)
+	var calls atomic.Int32
+	c.servers[0].Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		if err := json.NewEncoder(w).Encode(protocol.ErrorResponse{Code: protocol.CodeStorageError, Message: "write failed"}); err != nil {
+			t.Error(err)
+		}
+	})
+	_, diag := invoke(t, c.args("produce", "orders", "--value", "maybe stored"), "", 1)
+	if calls.Load() != 1 || !strings.Contains(diag, "outcome may be unknown") || !strings.Contains(diag, "explicit retry may duplicate") {
+		t.Fatalf("calls=%d diagnostic=%s", calls.Load(), diag)
+	}
+}
+
+func TestCorruptStartupDoesNotRegister(t *testing.T) {
+	dir := t.TempDir()
+	// "eA" is the encoded directory for topic "x".
+	path := filepath.Join(dir, "broker-1", "eA", "0.log")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("corrupt\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	ctl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(500)
+	}))
+	defer ctl.Close()
+	_, diag := invoke(t, []string{"broker", "--id", "1", "--listen", "127.0.0.1:0", "--advertise", "127.0.0.1:9091", "--controller", ctl.URL, "--data-dir", dir}, "", 1)
+	if calls.Load() != 0 || strings.Contains(diag, "ready") || !strings.Contains(diag, "storage error") {
+		t.Fatalf("corrupt broker started: calls=%d diagnostic=%s", calls.Load(), diag)
 	}
 }
 
@@ -318,7 +363,7 @@ func TestServerLifecycle(t *testing.T) {
 	}
 	addr := slot.Addr().String()
 	slot.Close()
-	invoke(t, []string{"broker", "--id", "0", "--listen", addr, "--advertise", addr, "--controller", l.Addr().String(), "--timeout", "20ms"}, "", 1)
+	invoke(t, []string{"broker", "--in-memory", "--id", "0", "--listen", addr, "--advertise", addr, "--controller", l.Addr().String(), "--timeout", "20ms"}, "", 1)
 	rebound, err := net.Listen("tcp", addr)
 	if err != nil {
 		t.Fatalf("listener leaked: %v", err)
@@ -329,7 +374,9 @@ func TestBrokerRequestLogs(t *testing.T) {
 	var logs bytes.Buffer
 	b := &broker.Broker{ID: 7}
 	tp := broker.TopicPartition{Topic: "x"}
-	b.AssignPartition(tp)
+	if err := b.AssignPartition(tp); err != nil {
+		t.Fatal(err)
+	}
 	s := httptest.NewServer(transport.NewBrokerServerWithLogger(b, slog.New(slog.NewTextHandler(&logs, nil))))
 	defer s.Close()
 	bc, _ := transport.NewHTTPBrokerClient(time.Second)

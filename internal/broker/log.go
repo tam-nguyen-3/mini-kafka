@@ -1,8 +1,14 @@
 package broker
 
 import (
+	"bufio"
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 )
@@ -12,6 +18,10 @@ var (
 	ErrOffsetOutOfRange = errors.New("offset out of range")
 	// ErrInvalidMaxRecords indicates a read limit is less than one.
 	ErrInvalidMaxRecords = errors.New("maxRecords must be at least 1")
+	// ErrStorage wraps disk failures. An append failure can have an uncertain outcome.
+	ErrStorage = errors.New("storage error")
+	// ErrClosed indicates an append or assignment after storage was closed.
+	ErrClosed = errors.New("storage closed")
 )
 
 // Record holds a key, value, offset, and wall-clock timestamp for a log entry.
@@ -33,13 +43,15 @@ func NewRecord(key, value string) Record {
 	}
 }
 
-// Log is an in-memory, append-only partition log with dense offsets starting at zero.
-// A Log is safe for concurrent use. Its zero value is an empty log ready for use.
-// A Log must not be copied after first use.
+// Log is an append-only partition log with offsets starting at zero.
+// Disk-persistent, read cache rebuilt from .log file by OpenLog.
 type Log struct {
 	mu      sync.RWMutex
 	records []Record
 	now     func() time.Time
+	file    *os.File
+	failed  error
+	closed  bool
 }
 
 // NewLog returns an empty log.
@@ -47,12 +59,123 @@ func NewLog() *Log {
 	return &Log{records: make([]Record, 0)}
 }
 
-// Append adds a record with the given key and value and returns it with its assigned
-// offset and the record clock's timestamp (time.Now by default). Offsets define
-// append order within this log; wall-clock timestamps may move backward.
-func (l *Log) Append(key, value string) Record {
+// OpenLog opens an append-only JSON-lines file and replays it into the read cache.
+func OpenLog(path string) (*Log, error) {
+	l, err := openLog(path)
+	if err != nil {
+		return nil, fmt.Errorf("%w: open log %q: %w", ErrStorage, path, err)
+	}
+	return l, nil
+}
+
+func openLog(path string) (_ *Log, err error) {
+	if err := mkdirDurable(filepath.Dir(path)); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0600)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, f.Close())
+		}
+	}()
+	l := NewLog()
+	r := bufio.NewReader(f)
+	var end int64 // tracks end of last valid record
+	for {
+		line, readErr := r.ReadBytes('\n')
+		if readErr != nil {
+			if readErr != io.EOF {
+				return nil, readErr
+			}
+			// at EOF if line contains byte, truncate
+			if len(line) != 0 {
+				if err := f.Truncate(end); err != nil {
+					return nil, err
+				}
+			}
+			break
+		}
+		var record Record
+		if err := decodeRecord(line, &record); err != nil {
+			return nil, fmt.Errorf("record at byte %d: %w", end, err)
+		}
+		if record.Offset != int64(len(l.records)) {
+			return nil, fmt.Errorf("record at byte %d: offset %d, want %d", end, record.Offset, len(l.records))
+		}
+		l.records = append(l.records, record)
+		end += int64(len(line))
+	}
+
+	if err := f.Sync(); err != nil {
+		return nil, err
+	}
+	if err := syncDirectory(filepath.Dir(path)); err != nil {
+		return nil, err
+	}
+	l.file = f
+	return l, nil
+}
+
+// decodeRecord decodes jsonl to Record object
+func decodeRecord(line []byte, record *Record) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(line, &fields); err != nil {
+		return err
+	}
+	for _, name := range []string{"offset", "timestamp", "key", "value"} {
+		v, ok := fields[name]
+		if !ok || bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
+			return fmt.Errorf("missing or null %s", name)
+		}
+	}
+	return json.Unmarshal(line, record)
+}
+
+// mkdirDurable syncs the parent entry of each newly created directory.
+func mkdirDurable(path string) error {
+	info, err := os.Stat(path)
+	if err == nil {
+		if !info.IsDir() {
+			return fmt.Errorf("%q is not a directory", path)
+		}
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	parent := filepath.Dir(path)
+	if err := mkdirDurable(parent); err != nil {
+		return err
+	}
+	if err := os.Mkdir(path, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	return syncDirectory(parent)
+}
+
+// syncDirectory asks os to persist changes in file to the directory
+func syncDirectory(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	return errors.Join(f.Sync(), f.Close())
+}
+
+// Append adds a record with key, value and returns Record with its
+// offset (the append order, in this case) and timestamp (time.Now by default).
+func (l *Log) Append(key, value string) (Record, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.closed {
+		return Record{}, ErrClosed
+	}
+	if l.failed != nil {
+		return Record{}, l.failed
+	}
 
 	now := l.now
 	if now == nil {
@@ -60,8 +183,40 @@ func (l *Log) Append(key, value string) Record {
 	}
 	record := Record{Key: key, Value: value, Timestamp: now().UnixMilli()}
 	record.Offset = int64(len(l.records))
+	if l.file != nil {
+		data, err := json.Marshal(record)
+		if err != nil {
+			return Record{}, err
+		}
+		data = append(data, '\n')
+		n, err := l.file.Write(data)
+		if n != len(data) {
+			err = errors.Join(err, io.ErrShortWrite)
+		}
+		if err != nil {
+			l.failed = fmt.Errorf("%w: append outcome may be unknown; reopen log before writing again: %w", ErrStorage, err)
+			return Record{}, l.failed
+		}
+	}
 	l.records = append(l.records, record)
-	return record
+	return record, nil
+}
+
+// Close releases the file, serializing with appends. Cached reads remain valid.
+// It does not sync pending writes; flushing remains the OS's responsibility.
+func (l *Log) Close() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return nil
+	}
+	l.closed = true
+	if l.file != nil {
+		if err := l.file.Close(); err != nil {
+			return fmt.Errorf("%w: close log: %w", ErrStorage, err)
+		}
+	}
+	return nil
 }
 
 // ReadFrom returns up to maxRecords records starting at offset, inclusive.

@@ -9,10 +9,13 @@ import (
 )
 
 // newLogWith returns a log holding n records with values "v0".."v{n-1}".
-func newLogWith(n int) *Log {
+func newLogWith(t *testing.T, n int) *Log {
+	t.Helper()
 	l := NewLog()
 	for i := range n {
-		l.Append("", fmt.Sprintf("v%d", i))
+		if _, err := l.Append("", fmt.Sprintf("v%d", i)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return l
 }
@@ -23,7 +26,10 @@ func TestAppendAssignsSequentialOffsetsFromZero(t *testing.T) {
 		t.Fatalf("empty log NextOffset = %d, want 0", got)
 	}
 	for want := int64(0); want < 5; want++ {
-		rec := l.Append("k", "v")
+		rec, err := l.Append("k", "v")
+		if err != nil {
+			t.Fatal(err)
+		}
 		if rec.Offset != want {
 			t.Fatalf("Append offset = %d, want %d", rec.Offset, want)
 		}
@@ -34,7 +40,7 @@ func TestAppendAssignsSequentialOffsetsFromZero(t *testing.T) {
 }
 
 func TestReadFromReturnsRecordsInOrder(t *testing.T) {
-	l := newLogWith(5)
+	l := newLogWith(t, 5)
 	recs, err := l.ReadFrom(0, 10)
 	if err != nil {
 		t.Fatal(err)
@@ -69,7 +75,7 @@ func TestReadFrom(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			l := newLogWith(5)
+			l := newLogWith(t, 5)
 			recs, err := l.ReadFrom(tc.offset, tc.max)
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("err = %v, want %v", err, tc.wantErr)
@@ -86,7 +92,9 @@ func TestReadFrom(t *testing.T) {
 
 func TestReadFromReturnsCopy(t *testing.T) {
 	l := NewLog()
-	l.Append("k", "original")
+	if _, err := l.Append("k", "original"); err != nil {
+		t.Fatal(err)
+	}
 
 	recs, err := l.ReadFrom(0, 10)
 	if err != nil {
@@ -111,7 +119,12 @@ func TestConcurrentAppendsGetUniqueDenseOffsets(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			offsets <- l.Append("", "v").Offset
+			record, err := l.Append("", "v")
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			offsets <- record.Offset
 		}()
 	}
 	wg.Wait()

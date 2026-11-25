@@ -286,7 +286,7 @@ func (r *runner) startBroker(ctx context.Context, i int, restart bool) (*child, 
 	if restart {
 		name += "-restart"
 	}
-	args := []string{"broker", "--id", fmt.Sprint(i + 1), "--listen", r.backendAddrs[i], "--advertise", r.targets[i].Addr, "--controller", r.controllerAddr}
+	args := []string{"broker", "--in-memory", "--id", fmt.Sprint(i + 1), "--listen", r.backendAddrs[i], "--advertise", r.targets[i].Addr, "--controller", r.controllerAddr}
 	switch i {
 	case 0:
 		args = append(args, "--clock-step=-1s")
