@@ -173,9 +173,10 @@ func (c *HTTPControllerClient) RegisterBroker(ctx context.Context, id broker.Bro
 }
 
 // CreateTopic waits for all assignments; failures may leave a pending plan.
-func (c *HTTPControllerClient) CreateTopic(ctx context.Context, name string, numPartitions int) error {
+func (c *HTTPControllerClient) CreateTopic(ctx context.Context, name string, numPartitions, replicationFactor int) error {
 	var out protocol.EmptyResponse
-	return request(ctx, c.client, c.baseURL, "POST", "/topics", protocol.CreateTopicRequest{Name: name, Partitions: numPartitions}, &out)
+	req := protocol.CreateTopicRequest{Name: name, Partitions: numPartitions, ReplicationFactor: replicationFactor}
+	return request(ctx, c.client, c.baseURL, "POST", "/topics", req, &out)
 }
 
 // Metadata returns published ownership and registered destinations.

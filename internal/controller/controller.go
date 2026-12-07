@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -24,36 +25,44 @@ var (
 	ErrInvalidTopicName = errors.New("blank topic name")
 	// ErrInvalidPartitionCount indicates a non-positive partition count.
 	ErrInvalidPartitionCount = errors.New("partition count must be positive")
+	// ErrInvalidReplicationFactor indicates a non-positive replication factor.
+	ErrInvalidReplicationFactor = errors.New("replication factor must be positive")
 	// ErrNoBrokers indicates that placement cannot start without a broker.
 	ErrNoBrokers = errors.New("no brokers registered")
+	// ErrInsufficientBrokers indicates that placement needs more registered brokers.
+	ErrInsufficientBrokers = errors.New("insufficient brokers for replication factor")
 	// ErrTopicAlreadyExists indicates an already published topic.
 	ErrTopicAlreadyExists = errors.New("topic already exists")
 	// ErrPendingTopicConflict indicates a retry with different parameters.
-	ErrPendingTopicConflict = errors.New("pending topic has a different partition count")
+	ErrPendingTopicConflict = errors.New("pending topic has a different partition count or replication factor")
 )
 
-// BrokerClient assigns storage without coupling the controller to HTTP.
-// Implementations must honor ctx and make repeated assignments idempotent.
+// BrokerClient assigns storage for a topic partition. Repeated assignments are idempotent.
 // Network implementations must also bound their waits with finite timeouts.
 type BrokerClient interface {
 	AssignPartition(ctx context.Context, target broker.BrokerInfo, tp broker.TopicPartition) error
 }
 
-type assignment struct {
-	target broker.BrokerInfo
-	tp     broker.TopicPartition
+type partitionAssignment struct {
+	tp       broker.TopicPartition
+	replicas []broker.BrokerInfo
+}
+
+type topicPlan struct {
+	replicationFactor int
+	partitions        []partitionAssignment
 }
 
 // Controller owns metadata, never broker-local logs. Construct it with New.
 // Methods are safe for concurrent use; a Controller must not be copied.
 // All state is lost on restart. There is no automatic reassignment when a
-// broker joins, failure detection, or replication in this iteration.
+// broker joins, failure detection, or record replication in this iteration.
 type Controller struct {
 	client     BrokerClient
 	createGate chan struct{}
 	mu         sync.RWMutex
 	brokers    map[broker.BrokerID]broker.BrokerInfo
-	pending    map[string][]assignment
+	pending    map[string]topicPlan
 	published  map[string][]broker.PartitionMetadata
 }
 
@@ -66,7 +75,7 @@ func New(client BrokerClient) (*Controller, error) {
 		client:     client,
 		createGate: make(chan struct{}, 1),
 		brokers:    make(map[broker.BrokerID]broker.BrokerInfo),
-		pending:    make(map[string][]assignment),
+		pending:    make(map[string]topicPlan),
 		published:  make(map[string][]broker.PartitionMetadata),
 	}, nil
 }
@@ -87,20 +96,26 @@ func (c *Controller) RegisterBroker(id broker.BrokerID, addr string) error {
 	return nil
 }
 
-// CreateTopic assigns partitions round-robin over a sorted broker snapshot.
-// Calls serialize, but registration and metadata reads remain available during
-// assignment. The caller supplies cancellation/deadlines.
+// CreateTopic assigns partition replicas to registered brokers in round-robin
+// order by broker ID. The first replica in each partition's assignment is its
+// leader. The controller handles one topic creation at a time while continuing
+// to accept broker registrations and serve metadata requests.
 //
-// Metadata is published only after all assignments acknowledge. Failure leaves
-// a pending plan: an explicit retry with the same count replays that plan,
-// including acknowledged assignments; a different count conflicts. This is
-// not a distributed transaction: unadvertised storage can remain on brokers.
-func (c *Controller) CreateTopic(ctx context.Context, name string, numPartitions int) error {
+// The controller publishes topic metadata only after the brokers acknowledge
+// every replica assignment. If creation fails after the controller chooses the
+// replica placement, the topic stays pending and some brokers may already have
+// local partition logs. Retrying with the same topic name, partition count,
+// and replication factor resends all original assignments, including those
+// the brokers already acknowledged.
+func (c *Controller) CreateTopic(ctx context.Context, name string, numPartitions, replicationFactor int) error {
 	if strings.TrimSpace(name) == "" {
 		return ErrInvalidTopicName
 	}
 	if numPartitions < 1 {
 		return ErrInvalidPartitionCount
+	}
+	if replicationFactor < 1 {
+		return ErrInvalidReplicationFactor
 	}
 	select {
 	case c.createGate <- struct{}{}:
@@ -111,52 +126,65 @@ func (c *Controller) CreateTopic(ctx context.Context, name string, numPartitions
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	plan, err := c.reservePlan(name, numPartitions)
+	plan, err := c.reservePlan(name, numPartitions, replicationFactor)
 	if err != nil {
 		return err
 	}
-	for _, a := range plan {
-		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("assign %s to broker %d: %w", a.tp, a.target.ID, err)
-		}
-		if err := c.client.AssignPartition(ctx, a.target, a.tp); err != nil {
-			return fmt.Errorf("assign %s to broker %d: %w", a.tp, a.target.ID, err)
+	for _, a := range plan.partitions {
+		for _, target := range a.replicas {
+			if err := ctx.Err(); err != nil {
+				return fmt.Errorf("assign %s to broker %d: %w", a.tp, target.ID, err)
+			}
+			if err := c.client.AssignPartition(ctx, target, a.tp); err != nil {
+				return fmt.Errorf("assign %s to broker %d: %w", a.tp, target.ID, err)
+			}
 		}
 	}
+	partitions := make([]broker.PartitionMetadata, len(plan.partitions))
+	for i, a := range plan.partitions {
+		ids := make([]broker.BrokerID, len(a.replicas))
+		for j, target := range a.replicas {
+			ids[j] = target.ID
+		}
+		partitions[i] = broker.PartitionMetadata{TopicPartition: a.tp, Leader: ids[0], Replicas: ids}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("publish topic %q: %w", name, err)
 	}
-	partitions := make([]broker.PartitionMetadata, len(plan))
-	for i, a := range plan {
-		partitions[i] = broker.PartitionMetadata{TopicPartition: a.tp, Leader: a.target.ID}
-	}
-	c.mu.Lock()
 	c.published[name] = partitions
 	delete(c.pending, name)
-	c.mu.Unlock()
 	return nil
 }
 
 // reservePlan returns an immutable plan; the creation gate protects its use.
-func (c *Controller) reservePlan(name string, count int) ([]assignment, error) {
+func (c *Controller) reservePlan(name string, count, replicationFactor int) (topicPlan, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if _, ok := c.published[name]; ok {
-		return nil, fmt.Errorf("%w: %q", ErrTopicAlreadyExists, name)
+		return topicPlan{}, fmt.Errorf("%w: %q", ErrTopicAlreadyExists, name)
 	}
 	if plan, ok := c.pending[name]; ok {
-		if len(plan) != count {
-			return nil, fmt.Errorf("%w: %q", ErrPendingTopicConflict, name)
+		if len(plan.partitions) != count || plan.replicationFactor != replicationFactor {
+			return topicPlan{}, fmt.Errorf("%w: %q", ErrPendingTopicConflict, name)
 		}
 		return plan, nil
 	}
 	if len(c.brokers) == 0 {
-		return nil, ErrNoBrokers
+		return topicPlan{}, ErrNoBrokers
+	}
+	if replicationFactor > len(c.brokers) {
+		return topicPlan{}, fmt.Errorf("%w: requested %d, registered %d", ErrInsufficientBrokers, replicationFactor, len(c.brokers))
 	}
 	brokers := c.sortedBrokers()
-	plan := make([]assignment, count)
-	for i := range plan {
-		plan[i] = assignment{target: brokers[i%len(brokers)], tp: broker.TopicPartition{Topic: name, Partition: i}}
+	plan := topicPlan{replicationFactor: replicationFactor, partitions: make([]partitionAssignment, count)}
+	for i := range plan.partitions {
+		replicas := make([]broker.BrokerInfo, replicationFactor)
+		for j := range replicas {
+			replicas[j] = brokers[(i%len(brokers)+j)%len(brokers)]
+		}
+		plan.partitions[i] = partitionAssignment{tp: broker.TopicPartition{Topic: name, Partition: i}, replicas: replicas}
 	}
 	c.pending[name] = plan
 	return plan, nil
@@ -178,7 +206,10 @@ func (c *Controller) Metadata() broker.ClusterMetadata {
 	c.mu.RLock()
 	metadata := broker.ClusterMetadata{Brokers: c.sortedBrokers(), Partitions: make([]broker.PartitionMetadata, 0)}
 	for _, partitions := range c.published {
-		metadata.Partitions = append(metadata.Partitions, partitions...)
+		for _, p := range partitions {
+			p.Replicas = slices.Clone(p.Replicas)
+			metadata.Partitions = append(metadata.Partitions, p)
+		}
 	}
 	c.mu.RUnlock()
 	sort.Slice(metadata.Partitions, func(i, j int) bool {

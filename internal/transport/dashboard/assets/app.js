@@ -47,11 +47,13 @@ function renderTopic(){
  const groups=new Map();for(const p of partitions()){if(!groups.has(p.leader))groups.set(p.leader,[]);groups.get(p.leader).push(p);}
  // Reconcile existing buttons, retaining keyboard focus across observation refreshes.
  for(const old of root.querySelectorAll('.empty'))old.remove();
- for(const [leader,ps] of groups){let group=[...root.children].find(n=>n.dataset.owner===String(leader));if(!group){group=el('div');group.dataset.owner=String(leader);group.append(el('p','BROKER '+leader,'owner-label'));root.append(group);}
- for(const p of ps){const key=p.topic+'/'+p.partition;let lane=existing.get(key);if(!lane){lane=el('button',undefined,'lane');lane.type='button';lane.dataset.partition=key;lane.append(el('span','P'+p.partition,'lane-id'),el('span',undefined,'log-track'),el('span',undefined,'lane-end'));lane.addEventListener('click',()=>selectPartition(p));group.append(lane);}existing.delete(key);
+ for(const [leader,ps] of groups){let group=[...root.children].find(n=>n.dataset.owner===String(leader));if(!group){group=el('div');group.dataset.owner=String(leader);group.append(el('p','LEADER BROKER '+leader,'owner-label'));root.append(group);}
+ for(const p of ps){const key=p.topic+'/'+p.partition;let lane=existing.get(key);if(!lane){lane=el('button',undefined,'lane');lane.type='button';lane.dataset.partition=key;lane.append(el('span','P'+p.partition,'lane-id'),el('span',undefined,'log-track'),el('span',undefined,'lane-end'),el('span',undefined,'lane-replicas'));lane.addEventListener('click',()=>selectPartition(p));group.append(lane);}existing.delete(key);
  const b=brokerFor(p),end=b?.partitions?.find(v=>v.topic===p.topic&&v.partition===p.partition)?.leo;
- lane.setAttribute('aria-pressed',String(state.selected?.topic===p.topic&&state.selected?.partition===p.partition));lane.setAttribute('aria-label',p.topic+' partition '+p.partition+', broker '+leader+', log end '+(end??'unknown'));
+ const replicas=(p.replicas??[leader]).join(', ');
+ lane.setAttribute('aria-pressed',String(state.selected?.topic===p.topic&&state.selected?.partition===p.partition));lane.setAttribute('aria-label',p.topic+' partition '+p.partition+', leader broker '+leader+', replicas '+replicas+', log end '+(end??'unknown'));
  lane.querySelector('.lane-end').textContent=end===undefined?'missing':('LEO '+end+(b.error?' · stale':''));
+ lane.querySelector('.lane-replicas').textContent='Replicas '+replicas;
  const signature=String(end);const track=lane.querySelector('.log-track');if(track.dataset.end!==signature){track.replaceChildren();if(end!==undefined){const n=BigInt(end),start=n>6n?n-6n:0n;for(let i=start;i<n;i++)track.append(el('span',String(i),'offset-cell'));if(n===0n)track.append(el('span','Empty log','caption'));}track.dataset.end=signature;}
  }}
  for(const lane of existing.values())lane.remove();for(const group of [...root.children])if(group.dataset.owner&&!group.querySelector('.lane'))group.remove();
@@ -78,7 +80,30 @@ async function consumerOperation(action,fields={}){
 }
 $('new-session').addEventListener('click',newSession);
 $('topic').addEventListener('change',()=>{state.topic=$('topic').value;renderTopic();buttons();});
-$('topic-form').addEventListener('submit',async e=>{e.preventDefault();const name=$('topic-name'),count=$('topic-count');for(const n of [name,count])n.removeAttribute('aria-invalid');let invalid=!name.value.trim()?name:!/^\d+$/.test(count.value)||Number(count.value)<1||Number(count.value)>1000?count:null;if(invalid){invalid.setAttribute('aria-invalid','true');invalid.focus();message('topic-message','Enter a topic name and 1–1000 partitions.','error');return;}const button=e.submitter;button.disabled=true;message('topic-message','Assigning partitions…');try{await api('topics',{name:name.value,partitions:Number(count.value)});message('topic-message','Topic created.','success');state.topic=name.value;state.cluster=await api('cluster');renderCluster();}catch(err){message('topic-message',err.message,'error');}finally{button.disabled=false;}});
+$('topic-form').addEventListener('submit',async e=>{
+ e.preventDefault();
+ const name=$('topic-name'),count=$('topic-count'),factor=$('replication-factor');
+ const partitions=Number(count.value),replicationFactor=Number(factor.value);
+ const fields=[
+  [name,name.value.trim()!=='','Enter a topic name.'],
+  [count,Number.isInteger(partitions)&&partitions>=1&&partitions<=1000,'Enter 1–1000 partitions.'],
+  [factor,Number.isSafeInteger(replicationFactor)&&replicationFactor>=1,'Enter a positive whole-number replication factor.']
+ ];
+ for(const [input,valid] of fields)input.setAttribute('aria-invalid',String(!valid));
+ const invalid=fields.find(([,valid])=>!valid);
+ if(invalid){invalid[0].focus();message('topic-message',invalid[2],'error');return;}
+ const button=e.submitter;
+ button.disabled=true;
+ message('topic-message','Assigning partitions…');
+ try{
+  await api('topics',{name:name.value,partitions,replicationFactor});
+  message('topic-message','Topic created.','success');
+  state.topic=name.value;
+  state.cluster=await api('cluster');
+  renderCluster();
+ }catch(err){message('topic-message',err.message,'error');}
+ finally{button.disabled=false;}
+});
 $('produce-form').addEventListener('submit',async e=>{e.preventDefault();if(state.producerBusy||!state.session||!state.topic)return;state.producerBusy=true;buttons();message('produce-message','Sending record…');try{const v=await api('produce',{id:state.session,topic:state.topic,key:$('record-key').value,value:$('record-value').value});message('produce-message','Acknowledged · partition '+v.partition+' · offset '+v.offset,'success');}catch(err){const unknown=err.ambiguous||!err.status;message('produce-message',err.message+(unknown?' Outcome unknown: the record may be stored. No automatic retry; sending again may duplicate it.':''),unknown?'warning':'error');if(err.status===410){state.session=null;$('session-status').textContent='Session expired · create a new session';}}finally{state.producerBusy=false;buttons();}});
 $('record-value').addEventListener('input',e=>{e.target.style.height='auto';e.target.style.height=Math.min(e.target.scrollHeight,320)+'px';});
 $('inspect-form').addEventListener('submit',e=>{e.preventDefault();inspect();});$('inspect-refresh').addEventListener('click',inspect);$('inspect-next').addEventListener('click',()=>{if(state.next!==null){$('inspect-offset').value=state.next;inspect();}});

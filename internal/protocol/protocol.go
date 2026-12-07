@@ -10,10 +10,14 @@ type RegisterBrokerRequest = broker.BrokerInfo
 // AssignPartitionRequest identifies storage to create idempotently.
 type AssignPartitionRequest = broker.TopicPartition
 
-// CreateTopicRequest requests a fixed number of partitions.
+// DefaultReplicationFactor applies when a topic request omits the factor.
+const DefaultReplicationFactor = 1
+
+// CreateTopicRequest requests a fixed number of partitions and copies per partition.
 type CreateTopicRequest struct {
-	Name       string `json:"name"`
-	Partitions int    `json:"partitions"`
+	Name              string `json:"name"`
+	Partitions        int    `json:"partitions"`
+	ReplicationFactor int    `json:"replicationFactor"`
 }
 
 // ProduceRequest appends a string key/value to one partition.
@@ -53,26 +57,28 @@ type EmptyResponse struct{}
 type ErrorCode string
 
 const (
-	CodeInvalidRequest          ErrorCode = "invalid_request"
-	CodeInvalidBrokerAddress    ErrorCode = "invalid_broker_address"
-	CodeInvalidTopicName        ErrorCode = "invalid_topic_name"
-	CodeInvalidPartitionCount   ErrorCode = "invalid_partition_count"
-	CodeInvalidMaxRecords       ErrorCode = "invalid_max_records"
-	CodeOffsetOutOfRange        ErrorCode = "offset_out_of_range"
-	CodeUnknownTopicOrPartition ErrorCode = "unknown_topic_or_partition"
-	CodeBrokerConflict          ErrorCode = "broker_conflict"
-	CodeTopicAlreadyExists      ErrorCode = "topic_already_exists"
-	CodePendingTopicConflict    ErrorCode = "pending_topic_conflict"
-	CodeNoBrokers               ErrorCode = "no_brokers"
-	CodeUnavailable             ErrorCode = "unavailable"
-	CodeDeadlineExceeded        ErrorCode = "deadline_exceeded"
-	CodeCanceled                ErrorCode = "canceled"
-	CodeInternal                ErrorCode = "internal_error"
-	CodeStorageError            ErrorCode = "storage_error"
-	CodeNotFound                ErrorCode = "not_found"
-	CodeMethodNotAllowed        ErrorCode = "method_not_allowed"
-	CodeBodyTooLarge            ErrorCode = "body_too_large"
-	CodeUnsupportedMediaType    ErrorCode = "unsupported_media_type"
+	CodeInvalidRequest           ErrorCode = "invalid_request"
+	CodeInvalidBrokerAddress     ErrorCode = "invalid_broker_address"
+	CodeInvalidTopicName         ErrorCode = "invalid_topic_name"
+	CodeInvalidPartitionCount    ErrorCode = "invalid_partition_count"
+	CodeInvalidReplicationFactor ErrorCode = "invalid_replication_factor"
+	CodeInvalidMaxRecords        ErrorCode = "invalid_max_records"
+	CodeOffsetOutOfRange         ErrorCode = "offset_out_of_range"
+	CodeUnknownTopicOrPartition  ErrorCode = "unknown_topic_or_partition"
+	CodeBrokerConflict           ErrorCode = "broker_conflict"
+	CodeTopicAlreadyExists       ErrorCode = "topic_already_exists"
+	CodePendingTopicConflict     ErrorCode = "pending_topic_conflict"
+	CodeNoBrokers                ErrorCode = "no_brokers"
+	CodeInsufficientBrokers      ErrorCode = "insufficient_brokers"
+	CodeUnavailable              ErrorCode = "unavailable"
+	CodeDeadlineExceeded         ErrorCode = "deadline_exceeded"
+	CodeCanceled                 ErrorCode = "canceled"
+	CodeInternal                 ErrorCode = "internal_error"
+	CodeStorageError             ErrorCode = "storage_error"
+	CodeNotFound                 ErrorCode = "not_found"
+	CodeMethodNotAllowed         ErrorCode = "method_not_allowed"
+	CodeBodyTooLarge             ErrorCode = "body_too_large"
+	CodeUnsupportedMediaType     ErrorCode = "unsupported_media_type"
 )
 
 // ErrorResponse retains a stable code and human-readable diagnostics.

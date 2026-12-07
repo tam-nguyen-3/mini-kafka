@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/tam-nguyen-3/mini-kafka/internal/broker"
@@ -91,10 +92,18 @@ func describe(ctx context.Context, mc *transport.HTTPControllerClient, bc *trans
 			failures = append(failures, s.err)
 		}
 	}
-	out.printf("TOPIC\tPARTITION\tBROKER\tADDR\tLEO\n")
+	out.printf("TOPIC\tPARTITION\tBROKER\tADDR\tLEO\tREPLICAS\n")
 	assigned := make(map[broker.BrokerID]bool)
 	for _, p := range m.Partitions {
-		assigned[p.Leader] = true
+		replicaIDs := p.Replicas
+		if len(replicaIDs) == 0 {
+			replicaIDs = []broker.BrokerID{p.Leader}
+		}
+		replicas := make([]string, 0, len(replicaIDs))
+		for _, id := range replicaIDs {
+			assigned[id] = true
+			replicas = append(replicas, strconv.Itoa(int(id)))
+		}
 		s := states[p.Leader]
 		leo := "unavailable"
 		if s.err == nil {
@@ -105,7 +114,7 @@ func describe(ctx context.Context, mc *transport.HTTPControllerClient, bc *trans
 				failures = append(failures, fmt.Errorf("broker %d missing %s", p.Leader, p.TopicPartition))
 			}
 		}
-		out.printf("%q\t%d\t%d\t%q\t%s\n", p.Topic, p.Partition, p.Leader, byID[p.Leader].Addr, leo)
+		out.printf("%q\t%d\t%d\t%q\t%s\t%s\n", p.Topic, p.Partition, p.Leader, byID[p.Leader].Addr, leo, strings.Join(replicas, ","))
 	}
 	for _, b := range m.Brokers {
 		if !assigned[b.ID] {

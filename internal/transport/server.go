@@ -236,11 +236,11 @@ func NewControllerServer(c *controller.Controller) http.Handler {
 			writeJSON(w, 200, protocol.EmptyResponse{})
 		}},
 		"/topics": {"POST", func(w http.ResponseWriter, r *http.Request) {
-			var req protocol.CreateTopicRequest
+			req := protocol.CreateTopicRequest{ReplicationFactor: protocol.DefaultReplicationFactor}
 			if !decodeBody(w, r, &req, "name", "partitions") {
 				return
 			}
-			if err := c.CreateTopic(r.Context(), req.Name, req.Partitions); err != nil {
+			if err := c.CreateTopic(r.Context(), req.Name, req.Partitions, req.ReplicationFactor); err != nil {
 				writeError(w, err)
 				return
 			}

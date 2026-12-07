@@ -22,6 +22,8 @@ import (
 
 	"github.com/tam-nguyen-3/mini-kafka/internal/broker"
 	"github.com/tam-nguyen-3/mini-kafka/internal/client"
+	"github.com/tam-nguyen-3/mini-kafka/internal/controller"
+	"github.com/tam-nguyen-3/mini-kafka/internal/protocol"
 	"github.com/tam-nguyen-3/mini-kafka/internal/transport"
 )
 
@@ -30,7 +32,7 @@ var assets embed.FS
 
 type Controller interface {
 	client.MetadataClient
-	CreateTopic(context.Context, string, int) error
+	CreateTopic(context.Context, string, int, int) error
 }
 type Brokers interface {
 	client.BrokerClient
@@ -177,16 +179,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "GET /api/records":
 		s.records(w, r)
 	case "POST /api/topics":
-		var v struct {
-			Name       string `json:"name"`
-			Partitions int    `json:"partitions"`
-		}
+		v := protocol.CreateTopicRequest{ReplicationFactor: protocol.DefaultReplicationFactor}
 		if err := decode(w, r, &v); err != nil {
 			fail(w, 400, err)
 			return
 		}
-		if err := s.controller.CreateTopic(ctx, v.Name, v.Partitions); err != nil {
-			fail(w, 502, fmt.Errorf("%w; partial assignment may remain; explicitly retry the same name and count", err))
+		if err := s.controller.CreateTopic(ctx, v.Name, v.Partitions, v.ReplicationFactor); err != nil {
+			switch {
+			case errors.Is(err, controller.ErrInvalidReplicationFactor):
+				fail(w, http.StatusBadRequest, err)
+			case errors.Is(err, controller.ErrInsufficientBrokers):
+				fail(w, http.StatusServiceUnavailable, err)
+			default:
+				fail(w, http.StatusBadGateway, fmt.Errorf("%w; partial assignment may remain; explicitly retry with the same name, partition count, and replication factor", err))
+			}
 			return
 		}
 		respond(w, 200, map[string]bool{"created": true})

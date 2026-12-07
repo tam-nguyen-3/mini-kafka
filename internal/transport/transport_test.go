@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -140,7 +141,7 @@ func TestClusterHTTPRoundTrip(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := cc.CreateTopic(ctx, "orders & events", 6); err != nil {
+	if err := cc.CreateTopic(ctx, "orders & events", 6, 1); err != nil {
 		t.Fatal(err)
 	}
 	metadata, err := cc.Metadata(ctx)
@@ -224,9 +225,9 @@ func TestHTTPDomainErrors(t *testing.T) {
 			_, e := bc.Produce(ctx, target, broker.TopicPartition{Topic: "missing"}, "", "")
 			return e
 		}, broker.ErrUnknownTopicOrPartition, 404},
-		{"blank topic", func() error { return cc.CreateTopic(ctx, " ", 1) }, controller.ErrInvalidTopicName, 400},
-		{"count", func() error { return cc.CreateTopic(ctx, "x", 0) }, controller.ErrInvalidPartitionCount, 400},
-		{"no brokers", func() error { return cc.CreateTopic(ctx, "x", 1) }, controller.ErrNoBrokers, 503},
+		{"blank topic", func() error { return cc.CreateTopic(ctx, " ", 1, 1) }, controller.ErrInvalidTopicName, 400},
+		{"count", func() error { return cc.CreateTopic(ctx, "x", 0, 1) }, controller.ErrInvalidPartitionCount, 400},
+		{"no brokers", func() error { return cc.CreateTopic(ctx, "x", 1, 1) }, controller.ErrNoBrokers, 503},
 		{"bad address", func() error { return cc.RegisterBroker(ctx, 0, ":9091") }, controller.ErrInvalidBrokerAddress, 400},
 	}
 	for _, tc := range tests {
@@ -243,10 +244,40 @@ func TestHTTPDomainErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireError(t, cc.RegisterBroker(ctx, 0, "localhost:1"), controller.ErrBrokerConflict)
-	if err := cc.CreateTopic(ctx, "x", 1); err != nil {
+	for _, tc := range []struct {
+		factor int
+		want   error
+		code   protocol.ErrorCode
+		status int
+	}{
+		{0, controller.ErrInvalidReplicationFactor, protocol.CodeInvalidReplicationFactor, 400},
+		{-1, controller.ErrInvalidReplicationFactor, protocol.CodeInvalidReplicationFactor, 400},
+		{2, controller.ErrInsufficientBrokers, protocol.CodeInsufficientBrokers, 503},
+	} {
+		err := cc.CreateTopic(ctx, "x", 1, tc.factor)
+		requireError(t, err, tc.want)
+		var remote *RemoteError
+		if !errors.As(err, &remote) || remote.Code != tc.code || remote.StatusCode != tc.status {
+			t.Fatalf("factor %d: %v", tc.factor, err)
+		}
+	}
+	if state, err := bc.State(ctx, target); err != nil || len(state) != 1 || state[0].TopicPartition != tp {
+		t.Fatalf("invalid factor changed local storage: %+v %v", state, err)
+	}
+	if metadata, err := cc.Metadata(ctx); err != nil || len(metadata.Partitions) != 0 {
+		t.Fatalf("invalid factor changed metadata: %+v %v", metadata, err)
+	}
+
+	var out protocol.EmptyResponse
+	body := map[string]any{"name": "x", "partitions": 1}
+	if err := request(ctx, cc.client, cs.URL, "POST", "/topics", body, &out); err != nil {
 		t.Fatal(err)
 	}
-	requireError(t, cc.CreateTopic(ctx, "x", 1), controller.ErrTopicAlreadyExists)
+	metadata, err := cc.Metadata(ctx)
+	if err != nil || len(metadata.Partitions) != 1 || !slices.Equal(metadata.Partitions[0].Replicas, []broker.BrokerID{0}) {
+		t.Fatalf("omitted factor metadata: %+v %v", metadata, err)
+	}
+	requireError(t, cc.CreateTopic(ctx, "x", 1, 1), controller.ErrTopicAlreadyExists)
 }
 
 func TestAllErrorMappingsRoundTrip(t *testing.T) {
@@ -538,9 +569,9 @@ func TestPartialCreateRetryOverHTTP(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	err = cc.CreateTopic(ctx, "orders", 4)
+	err = cc.CreateTopic(ctx, "orders", 4, 2)
 	requireError(t, err, ErrUnavailable)
-	if !strings.Contains(err.Error(), "orders-1") || !strings.Contains(err.Error(), "broker 1") {
+	if !strings.Contains(err.Error(), "orders-0") || !strings.Contains(err.Error(), "broker 1") {
 		t.Fatalf("lost assignment context: %v", err)
 	}
 	md, err := cc.Metadata(ctx)
@@ -550,16 +581,20 @@ func TestPartialCreateRetryOverHTTP(t *testing.T) {
 	if len(b0.State()) != 1 || len(b1.State()) != 1 {
 		t.Fatalf("missing orphan storage: %+v %+v", b0.State(), b1.State())
 	}
-	tp := broker.TopicPartition{Topic: "orders", Partition: 1}
+	tp := broker.TopicPartition{Topic: "orders", Partition: 0}
 	if _, err := bc.Produce(ctx, broker.BrokerInfo{Addr: s1.URL}, tp, "k", "survives replay"); err != nil {
 		t.Fatal(err)
 	}
-	requireError(t, cc.CreateTopic(ctx, "orders", 5), controller.ErrPendingTopicConflict)
+	requireError(t, cc.CreateTopic(ctx, "orders", 5, 2), controller.ErrPendingTopicConflict)
+	requireError(t, cc.CreateTopic(ctx, "orders", 4, 1), controller.ErrPendingTopicConflict)
+	if len(b0.State()) != 1 || len(b1.State()) != 1 {
+		t.Fatalf("conflicting retry assigned storage: %+v %+v", b0.State(), b1.State())
+	}
 	// A newly registered broker must not change the retained placement plan.
 	if err := cc.RegisterBroker(ctx, 2, "localhost:1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := cc.CreateTopic(ctx, "orders", 4); err != nil {
+	if err := cc.CreateTopic(ctx, "orders", 4, 2); err != nil {
 		t.Fatal(err)
 	}
 	md, err = cc.Metadata(ctx)
@@ -567,9 +602,13 @@ func TestPartialCreateRetryOverHTTP(t *testing.T) {
 		t.Fatalf("metadata: %+v %v", md, err)
 	}
 	for _, p := range md.Partitions {
-		if p.Leader != broker.BrokerID(p.Partition%2) {
+		leader := broker.BrokerID(p.Partition % 2)
+		if p.Leader != leader || !slices.Equal(p.Replicas, []broker.BrokerID{leader, 1 - leader}) {
 			t.Fatalf("retry placement changed: %+v", p)
 		}
+	}
+	if len(b0.State()) != 4 || len(b1.State()) != 4 {
+		t.Fatalf("missing replica storage after retry: %+v %+v", b0.State(), b1.State())
 	}
 	records, err := bc.Fetch(ctx, broker.BrokerInfo{Addr: s1.URL}, tp, 0, 1)
 	if err != nil || len(records.Records) != 1 || records.Records[0].Value != "survives replay" {
@@ -656,7 +695,7 @@ func TestCreateCancellationReachesAssignment(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- cc.CreateTopic(ctx, "t", 1) }()
+	go func() { done <- cc.CreateTopic(ctx, "t", 1, 1) }()
 	select {
 	case <-entered:
 	case <-time.After(2 * time.Second):
@@ -674,7 +713,7 @@ func TestCreateCancellationReachesAssignment(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("cancellation did not reach broker")
 	}
-	if err := cc.CreateTopic(context.Background(), "t", 1); err != nil {
+	if err := cc.CreateTopic(context.Background(), "t", 1, 1); err != nil {
 		t.Fatalf("retry after cancellation: %v", err)
 	}
 	if len(c.Metadata().Partitions) != 1 || len(b.State()) != 1 {

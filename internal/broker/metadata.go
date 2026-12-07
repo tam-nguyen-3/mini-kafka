@@ -9,14 +9,15 @@ type BrokerInfo struct {
 	Addr string   `json:"addr"`
 }
 
-// PartitionMetadata identifies a partition and its owning broker. In this
-// iteration the leader is the sole owner; there are no replicas or failover.
+// PartitionMetadata identifies the brokers assigned to a partition. Replicas
+// lists the leader first, followed by the other brokers in placement order.
 type PartitionMetadata struct {
 	TopicPartition
-	Leader BrokerID `json:"leader"`
+	Leader   BrokerID   `json:"leader"`
+	Replicas []BrokerID `json:"replicas"`
 }
 
-// ClusterMetadata describes brokers and partition ownership without holding
+// ClusterMetadata describes brokers and partition placement without holding
 // record storage. Topics are represented by names in the partition list.
 type ClusterMetadata struct {
 	Brokers    []BrokerInfo        `json:"brokers"`

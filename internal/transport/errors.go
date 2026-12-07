@@ -54,10 +54,12 @@ var errorMappings = []errorMapping{
 	{controller.ErrInvalidBrokerAddress, protocol.CodeInvalidBrokerAddress, http.StatusBadRequest},
 	{controller.ErrInvalidTopicName, protocol.CodeInvalidTopicName, http.StatusBadRequest},
 	{controller.ErrInvalidPartitionCount, protocol.CodeInvalidPartitionCount, http.StatusBadRequest},
+	{controller.ErrInvalidReplicationFactor, protocol.CodeInvalidReplicationFactor, http.StatusBadRequest},
 	{controller.ErrBrokerConflict, protocol.CodeBrokerConflict, http.StatusConflict},
 	{controller.ErrTopicAlreadyExists, protocol.CodeTopicAlreadyExists, http.StatusConflict},
 	{controller.ErrPendingTopicConflict, protocol.CodePendingTopicConflict, http.StatusConflict},
 	{controller.ErrNoBrokers, protocol.CodeNoBrokers, http.StatusServiceUnavailable},
+	{controller.ErrInsufficientBrokers, protocol.CodeInsufficientBrokers, http.StatusServiceUnavailable},
 	{ErrUnavailable, protocol.CodeUnavailable, http.StatusServiceUnavailable},
 	{ErrInvalidRequest, protocol.CodeInvalidRequest, http.StatusBadRequest},
 }

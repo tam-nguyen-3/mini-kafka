@@ -75,6 +75,7 @@ func TestUsage(t *testing.T) {
 	}{
 		{nil, 0}, {[]string{"help"}, 0}, {[]string{"wat"}, 2}, {[]string{"topic"}, 2}, {[]string{"topic", "delete"}, 2},
 		{[]string{"topic", "create", "x", "--partitions", "0"}, 2}, {[]string{"produce", "x", "--value"}, 2},
+		{[]string{"topic", "create", "x", "--partitions", "1", "--replication-factor", "0"}, 2},
 		{[]string{"produce-bulk", "x", "--keys", "0"}, 2}, {[]string{"consume", "x", "--partition", "-1"}, 2},
 		{[]string{"consume", "x", "--from", "-1"}, 2}, {[]string{"consume", "x", "--poll-interval", "0s"}, 2},
 		{[]string{"describe", "--timeout", "0s"}, 2}, {[]string{"dump"}, 2},
@@ -163,7 +164,7 @@ func newCluster(t *testing.T) *cluster {
 	t.Cleanup(s.Close)
 	c.url = s.URL
 	c.mc, _ = transport.NewHTTPControllerClient(s.URL, time.Second)
-	if err := c.mc.CreateTopic(context.Background(), "orders", 6); err != nil {
+	if err := c.mc.CreateTopic(context.Background(), "orders", 6, 1); err != nil {
 		t.Fatal(err)
 	}
 	return c
@@ -174,6 +175,7 @@ func (c *cluster) args(args ...string) []string {
 func TestCommandsHTTP(t *testing.T) {
 	c := newCluster(t)
 	invoke(t, c.args("topic", "create", "other", "--partitions", "1"), "", 0)
+	invoke(t, c.args("topic", "create", "assigned", "--partitions", "1", "--replication-factor", "2"), "", 0)
 	out, _ := invoke(t, c.args("produce", "orders", "--key", "u\t1", "--value", "hello\nworld"), "ignored", 0)
 	if !strings.Contains(out, `"u\t1"`) || !strings.Contains(out, `"hello\nworld"`) {
 		t.Fatal(out)
@@ -189,8 +191,12 @@ func TestCommandsHTTP(t *testing.T) {
 		t.Fatalf("expected 17 records: %s", consumed)
 	}
 	desc, _ := invoke(t, c.args("describe"), "", 0)
-	if !strings.Contains(desc, "LEO") || strings.Contains(desc, "missing") {
+	if !strings.Contains(desc, "LEO\tREPLICAS\n") || strings.Contains(desc, "missing") {
 		t.Fatal(desc)
+	}
+	replicaRow := fmt.Sprintf("%q\t0\t0\t%q\t0\t0,1\n", "assigned", c.servers[0].URL)
+	if !strings.Contains(desc, replicaRow) {
+		t.Fatalf("missing replica placement %q in %s", replicaRow, desc)
 	}
 	dumped, _ := invoke(t, c.args("dump", "--broker", "0"), "", 0)
 	if !strings.Contains(dumped, "LEO=") {

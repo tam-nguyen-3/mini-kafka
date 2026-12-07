@@ -42,7 +42,7 @@ func TestConsumerHTTPClusterAndBrokerFailure(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := cc.CreateTopic(ctx, "orders", 6); err != nil {
+	if err := cc.CreateTopic(ctx, "orders", 6, 1); err != nil {
 		t.Fatal(err)
 	}
 	producer, err := client.NewProducer(cc, bc)

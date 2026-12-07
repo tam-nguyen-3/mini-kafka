@@ -35,6 +35,11 @@ func newController(t *testing.T, client BrokerClient, ids ...broker.BrokerID) *C
 
 func noop(context.Context, broker.BrokerInfo, broker.TopicPartition) error { return nil }
 
+type assignmentCall struct {
+	target broker.BrokerInfo
+	tp     broker.TopicPartition
+}
+
 func TestValidation(t *testing.T) {
 	if _, err := New(nil); !errors.Is(err, ErrInvalidBrokerClient) {
 		t.Fatalf("New(nil): %v", err)
@@ -55,7 +60,7 @@ func TestValidation(t *testing.T) {
 		{"orders", -1, ErrInvalidPartitionCount},
 		{"orders", 1, ErrNoBrokers},
 	} {
-		if err := c.CreateTopic(context.Background(), tc.name, tc.count); !errors.Is(err, tc.want) {
+		if err := c.CreateTopic(context.Background(), tc.name, tc.count, 1); !errors.Is(err, tc.want) {
 			t.Errorf("CreateTopic(%q, %d): %v, want %v", tc.name, tc.count, err, tc.want)
 		}
 	}
@@ -78,27 +83,39 @@ func TestValidation(t *testing.T) {
 }
 
 func TestPlacementAndMetadataCopies(t *testing.T) {
-	for _, count := range []int{1, 2, 6, 8} {
-		t.Run(fmt.Sprint(count), func(t *testing.T) {
-			var calls []assignment
+	for _, tc := range []struct {
+		name       string
+		count      int
+		placements [][]broker.BrokerID
+	}{
+		{"one replica", 8, [][]broker.BrokerID{{1}, {2}, {3}}},
+		{"two replicas", 8, [][]broker.BrokerID{{1, 2}, {2, 3}, {3, 1}}},
+		{"all brokers", 6, [][]broker.BrokerID{{1, 2, 3}, {2, 3, 1}, {3, 1, 2}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			count, factor := tc.count, len(tc.placements[0])
+			var calls []assignmentCall
 			c := newController(t, clientFunc(func(_ context.Context, b broker.BrokerInfo, tp broker.TopicPartition) error {
-				calls = append(calls, assignment{target: b, tp: tp})
+				calls = append(calls, assignmentCall{target: b, tp: tp})
 				return nil
 			}), 3, 1, 2)
-			for _, topic := range []string{"zebra", "orders"} {
-				if err := c.CreateTopic(context.Background(), topic, count); err != nil {
+			topics := []string{"zebra", "orders"}
+			for _, topic := range topics {
+				if err := c.CreateTopic(context.Background(), topic, count, factor); err != nil {
 					t.Fatal(err)
 				}
-				if err := c.CreateTopic(context.Background(), topic, count); !errors.Is(err, ErrTopicAlreadyExists) {
+				if err := c.CreateTopic(context.Background(), topic, count, factor); !errors.Is(err, ErrTopicAlreadyExists) {
 					t.Fatalf("duplicate topic: %v", err)
 				}
 			}
-			if len(calls) != count*2 {
+			if len(calls) != count*factor*len(topics) {
 				t.Fatalf("assignment calls: %v", calls)
 			}
 			for i, call := range calls {
-				p := i % count
-				if call.tp.Partition != p || call.target.ID != broker.BrokerID(p%3+1) || call.target.Addr != fmt.Sprintf("broker-%d", p%3+1) {
+				p := i / factor % count
+				id := tc.placements[p%3][i%factor]
+				topic := topics[i/(count*factor)]
+				if call.tp != (broker.TopicPartition{Topic: topic, Partition: p}) || call.target.ID != id || call.target.Addr != fmt.Sprintf("broker-%d", id) {
 					t.Fatalf("incorrect assignment: %+v", call)
 				}
 			}
@@ -116,13 +133,15 @@ func TestPlacementAndMetadataCopies(t *testing.T) {
 				if i >= count {
 					topic = "zebra"
 				}
-				if p.Topic != topic || p.Partition != i%count || p.Leader != broker.BrokerID((i%count)%3+1) {
+				replicas := tc.placements[(i%count)%3]
+				if p.Topic != topic || p.Partition != i%count || p.Leader != replicas[0] || !reflect.DeepEqual(p.Replicas, replicas) {
 					t.Fatalf("incorrect metadata: %+v", want)
 				}
 			}
 			copy := c.Metadata()
 			copy.Brokers[0].Addr = "mutated"
 			copy.Partitions[0].Leader = 99
+			copy.Partitions[0].Replicas[0] = 99
 			if !reflect.DeepEqual(c.Metadata(), want) {
 				t.Fatal("snapshot aliases state")
 			}
@@ -139,10 +158,10 @@ func TestPlacementAndMetadataCopies(t *testing.T) {
 func TestPartialFailureRetryPreservesPlanAndRecords(t *testing.T) {
 	lostResponse := errors.New("response lost")
 	brokers := map[broker.BrokerID]*broker.Broker{1: {ID: 1}, 2: {ID: 2}}
-	var calls []assignment
+	var calls []assignmentCall
 	fail := true
 	c := newController(t, clientFunc(func(_ context.Context, target broker.BrokerInfo, tp broker.TopicPartition) error {
-		calls = append(calls, assignment{target: target, tp: tp})
+		calls = append(calls, assignmentCall{target: target, tp: tp})
 		if err := brokers[target.ID].AssignPartition(tp); err != nil {
 			return err
 		}
@@ -151,7 +170,7 @@ func TestPartialFailureRetryPreservesPlanAndRecords(t *testing.T) {
 		}
 		return nil
 	}), 2, 1)
-	if err := c.CreateTopic(context.Background(), "orders", 4); !errors.Is(err, lostResponse) || !strings.Contains(err.Error(), "orders-1") || !strings.Contains(err.Error(), "broker 2") {
+	if err := c.CreateTopic(context.Background(), "orders", 4, 1); !errors.Is(err, lostResponse) || !strings.Contains(err.Error(), "orders-1") || !strings.Contains(err.Error(), "broker 2") {
 		t.Fatalf("assignment error lacks cause/context: %v", err)
 	}
 	if len(c.Metadata().Partitions) != 0 {
@@ -164,14 +183,14 @@ func TestPartialFailureRetryPreservesPlanAndRecords(t *testing.T) {
 	if err := c.RegisterBroker(3, "broker-3"); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.CreateTopic(context.Background(), "orders", 5); !errors.Is(err, ErrPendingTopicConflict) {
+	if err := c.CreateTopic(context.Background(), "orders", 5, 1); !errors.Is(err, ErrPendingTopicConflict) {
 		t.Fatalf("pending conflict: %v", err)
 	}
 	if len(calls) != 2 {
 		t.Fatal("conflicting create performed assignments")
 	}
 	fail = false
-	if err := c.CreateTopic(context.Background(), "orders", 4); err != nil {
+	if err := c.CreateTopic(context.Background(), "orders", 4, 1); err != nil {
 		t.Fatal(err)
 	}
 	if len(calls) != 6 || !reflect.DeepEqual(calls[:2], calls[2:4]) {
@@ -212,7 +231,7 @@ func TestBlockedAssignmentAllowsMetadataRegistrationAndCancellation(t *testing.T
 		return ctx.Err()
 	}), 1)
 	done := make(chan error, 1)
-	go func() { done <- c.CreateTopic(ctx, "orders", 2) }()
+	go func() { done <- c.CreateTopic(ctx, "orders", 2, 1) }()
 	await(t, entered)
 	readDone := make(chan broker.ClusterMetadata, 1)
 	go func() {
@@ -227,7 +246,7 @@ func TestBlockedAssignmentAllowsMetadataRegistrationAndCancellation(t *testing.T
 	}
 	waitCtx, cancelWait := context.WithCancel(context.Background())
 	waiting := make(chan error, 1)
-	go func() { waiting <- c.CreateTopic(waitCtx, "other", 1) }()
+	go func() { waiting <- c.CreateTopic(waitCtx, "other", 1, 1) }()
 	cancelWait()
 	if err := await(t, waiting); !errors.Is(err, context.Canceled) {
 		t.Fatalf("waiting cancellation: %v", err)
@@ -239,7 +258,7 @@ func TestBlockedAssignmentAllowsMetadataRegistrationAndCancellation(t *testing.T
 	if len(c.Metadata().Partitions) != 0 {
 		t.Fatal("canceled topic published")
 	}
-	if err := c.CreateTopic(context.Background(), "orders", 3); !errors.Is(err, ErrPendingTopicConflict) {
+	if err := c.CreateTopic(context.Background(), "orders", 3, 1); !errors.Is(err, ErrPendingTopicConflict) {
 		t.Fatalf("cancellation discarded pending plan: %v", err)
 	}
 }
@@ -259,14 +278,14 @@ func TestConcurrentCreatesSerialize(t *testing.T) {
 		return nil
 	}), 1, 2)
 	first := make(chan error, 1)
-	go func() { first <- c.CreateTopic(context.Background(), "orders", 3) }()
+	go func() { first <- c.CreateTopic(context.Background(), "orders", 3, 1) }()
 	await(t, entered)
 	results := make(chan error, 3)
 	for _, request := range []struct {
 		name  string
 		count int
 	}{{"orders", 3}, {"orders", 4}, {"other", 2}} {
-		go func() { results <- c.CreateTopic(context.Background(), request.name, request.count) }()
+		go func() { results <- c.CreateTopic(context.Background(), request.name, request.count, 1) }()
 	}
 	once.Do(func() { close(release) })
 	if err := await(t, first); err != nil {
@@ -306,13 +325,13 @@ func TestCancellationBeforeAndBetweenAssignments(t *testing.T) {
 				cancel()
 				return nil // cancellation can race with a successful acknowledgment
 			}), 1)
-			if err := c.CreateTopic(ctx, "orders", count); !errors.Is(err, context.Canceled) {
+			if err := c.CreateTopic(ctx, "orders", count, 1); !errors.Is(err, context.Canceled) {
 				t.Fatalf("cancellation: %v", err)
 			}
 			if calls != 1 || len(c.Metadata().Partitions) != 0 {
 				t.Fatalf("continued after cancellation: calls=%d, metadata=%v", calls, c.Metadata())
 			}
-			if err := c.CreateTopic(context.Background(), "orders", count+1); !errors.Is(err, ErrPendingTopicConflict) {
+			if err := c.CreateTopic(context.Background(), "orders", count+1, 1); !errors.Is(err, ErrPendingTopicConflict) {
 				t.Fatalf("pending plan discarded: %v", err)
 			}
 		})
@@ -324,10 +343,10 @@ func TestCancellationBeforeAndBetweenAssignments(t *testing.T) {
 	}), 1)
 	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel()
-	if err := c.CreateTopic(ctx, "orders", 3); !errors.Is(err, context.DeadlineExceeded) {
+	if err := c.CreateTopic(ctx, "orders", 3, 1); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expired deadline: %v", err)
 	}
-	if err := c.CreateTopic(context.Background(), "orders", 1); err != nil {
+	if err := c.CreateTopic(context.Background(), "orders", 1, 1); err != nil {
 		t.Fatalf("pre-canceled create reserved a plan or kept the gate: %v", err)
 	}
 	if calls != 1 {

@@ -19,6 +19,7 @@ import (
 
 	"github.com/tam-nguyen-3/mini-kafka/internal/broker"
 	"github.com/tam-nguyen-3/mini-kafka/internal/client"
+	"github.com/tam-nguyen-3/mini-kafka/internal/protocol"
 	"github.com/tam-nguyen-3/mini-kafka/internal/transport"
 )
 
@@ -90,7 +91,7 @@ const usage = `Usage: minikafka COMMAND [flags]
 Commands:
   controller --listen :9090
   broker --id ID --listen :9091 --advertise localhost:9091
-  topic create NAME --partitions N
+  topic create NAME --partitions N [--replication-factor N]
   produce TOPIC [--key KEY] [--value VALUE]  (otherwise read stdin lines)
   produce-bulk TOPIC [--count 100] [--keys 10]
   consume TOPIC [--partition N] [--from OFFSET] [--follow]
@@ -219,6 +220,7 @@ type options struct {
 	controller, listen, advertise, key, value string
 	timeout, interval                         time.Duration
 	id, partitions, count, keys, partition    int
+	replicationFactor                         int
 	from                                      int64
 	follow                                    bool
 	clockOffset, clockStep                    time.Duration
@@ -239,7 +241,7 @@ func dispatch(ctx context.Context, args []string, in io.Reader, out, diag *outpu
 			return invalid("expected topic create NAME --partitions N")
 		}
 		if args[0] == "--help" || args[0] == "-h" {
-			out.printf("Usage: minikafka topic create NAME --partitions N [--controller ADDR] [--timeout 5s]\n")
+			out.printf("Usage: minikafka topic create NAME --partitions N [--replication-factor N] [--controller ADDR] [--timeout 5s]\n")
 			return nil
 		}
 		if args[0] != "create" {
@@ -291,6 +293,7 @@ func dispatch(ctx context.Context, args []string, in io.Reader, out, diag *outpu
 		fs.StringVar(&o.advertise, "advertise", "", "required reachable advertised destination")
 	case "topic create":
 		fs.IntVar(&o.partitions, "partitions", 0, "required positive partition count")
+		fs.IntVar(&o.replicationFactor, "replication-factor", protocol.DefaultReplicationFactor, "number of brokers assigned to each partition")
 	case "produce":
 		fs.StringVar(&o.key, "key", "", "record key (empty selects round-robin)")
 		fs.StringVar(&o.value, "value", "", "single value; omit to read stdin lines up to 256 KiB")
@@ -341,6 +344,9 @@ func dispatch(ctx context.Context, args []string, in io.Reader, out, diag *outpu
 		if o.partitions <= 0 {
 			return invalid("--partitions must be positive")
 		}
+		if o.replicationFactor <= 0 {
+			return invalid("--replication-factor must be positive")
+		}
 	case "produce-bulk":
 		if o.count <= 0 || o.keys <= 0 {
 			return invalid("--count and --keys must be positive")
@@ -364,8 +370,8 @@ func dispatch(ctx context.Context, args []string, in io.Reader, out, diag *outpu
 	}
 	switch command {
 	case "topic create":
-		if err := mc.CreateTopic(ctx, pos[0], o.partitions); err != nil {
-			return fmt.Errorf("create: %w; partial assignment may remain; explicitly retry the same name/count", err)
+		if err := mc.CreateTopic(ctx, pos[0], o.partitions, o.replicationFactor); err != nil {
+			return fmt.Errorf("create: %w; partial assignment may remain; explicitly retry with the same name, partition count, and replication factor", err)
 		}
 		out.printf("created topic %q with %d partitions\n", pos[0], o.partitions)
 		return out.err

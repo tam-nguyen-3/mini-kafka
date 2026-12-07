@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -39,7 +40,7 @@ func setup(t *testing.T) fixture {
 			t.Fatal(err)
 		}
 	}
-	if err := cc.CreateTopic(context.Background(), "orders", 4); err != nil {
+	if err := cc.CreateTopic(context.Background(), "orders", 4, 1); err != nil {
 		t.Fatal(err)
 	}
 	cs := httptest.NewServer(transport.NewControllerServer(cc))
@@ -227,8 +228,36 @@ func TestTopicPartialFailureIsExplicit(t *testing.T) {
 	f := setup(t)
 	f.brokers[1].Close()
 	status, b := call(t, f.ui, "POST", "/api/topics", map[string]any{"name": "partial", "partitions": 2})
-	if status != 502 || !strings.Contains(string(b), "partial assignment") {
+	if status != 502 || !strings.Contains(string(b), "partial assignment") || !strings.Contains(string(b), "replication factor") {
 		t.Fatalf("%d %s", status, b)
+	}
+}
+
+func TestCreateTopicWithReplicationFactor(t *testing.T) {
+	f := setup(t)
+	body := map[string]any{"name": "assigned", "partitions": 1, "replicationFactor": 2}
+	ok(t, f.ui, "POST", "/api/topics", body)
+	var result snapshot
+	if err := json.Unmarshal(ok(t, f.ui, "GET", "/api/cluster", nil), &result); err != nil {
+		t.Fatal(err)
+	}
+	partitions := result.Metadata.Partitions
+	if len(partitions) != 5 || partitions[0].Topic != "assigned" || partitions[0].Leader != 1 ||
+		!slices.Equal(partitions[0].Replicas, []broker.BrokerID{1, 2}) {
+		t.Fatalf("dashboard metadata: %+v", partitions)
+	}
+	// The fixture created this existing topic with one copy per partition.
+	if !slices.Equal(partitions[1].Replicas, []broker.BrokerID{1}) {
+		t.Fatalf("existing partition placement: %+v", partitions[1])
+	}
+	body["name"] = "invalid"
+	body["replicationFactor"] = 0
+	if status, b := call(t, f.ui, "POST", "/api/topics", body); status != http.StatusBadRequest {
+		t.Fatalf("invalid factor: %d %s", status, b)
+	}
+	body["replicationFactor"] = 3
+	if status, b := call(t, f.ui, "POST", "/api/topics", body); status != http.StatusServiceUnavailable {
+		t.Fatalf("insufficient brokers: %d %s", status, b)
 	}
 }
 

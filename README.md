@@ -2,7 +2,7 @@
 
 A from-scratch Go project for learning distributed messaging. Mini-Kafka splits topics into ordered partitions stored by independent broker processes. A controller manages partition ownership; producers and consumers communicate directly with the owning brokers over HTTP/JSON.
 
-**Current status:** distribution, partition ordering, and disk persistence are implemented, with CLI inspection and repeatable failure experiments. Brokers persist records by default and recover their local partitions at startup. Replication, automatic failover, and consumer groups are planned. This project uses its own protocol and is not compatible with Apache Kafka clients.
+**Current status:** distribution, partition ordering, disk persistence, and replica placement are implemented, with CLI inspection and repeatable failure experiments. Brokers persist records by default and recover their local partitions at startup. Record replication, automatic failover, and consumer groups are planned. This project uses its own protocol and is not compatible with Apache Kafka clients.
 
 ## Requirements
 
@@ -72,6 +72,14 @@ In a **fifth terminal**, create a topic after all brokers are ready:
 
 Broker 1 should own partitions 0 and 3, broker 2 partitions 1 and 4, and broker 3 partitions 2 and 5. With a fresh data directory, each initially has a log-end offset (LEO) of 0: the offset of its next append.
 
+To assign two brokers to each partition of a new topic, run:
+
+```sh
+/tmp/minikafka topic create payments --partitions 3 --replication-factor 2 --controller 127.0.0.1:9090
+```
+
+The replication factor defaults to 1 and is limited by the number of registered brokers. With brokers 1, 2, and 3, the replica lists are `[1,2]`, `[2,3]`, and `[3,1]`. The first broker is the leader. Each assigned broker opens an independent log. Normal producers and consumers use the leader, and direct broker requests can access any local copy. Records written to the leader are currently stored on that broker only.
+
 Produce two records with the same key and read them back:
 
 ```sh
@@ -91,7 +99,7 @@ Send more data and inspect broker-local storage:
 /tmp/minikafka consume orders --partition 0 --from 0 --controller 127.0.0.1:9090
 ```
 
-`describe` lists ownership and LEOs; `dump` shows records stored on one broker. Record tables contain `TOPIC`, `PARTITION`, `BROKER`, `OFFSET`, `KEY`, and `VALUE`. Offsets start at zero independently in each partition. Add `--timestamps` to `consume` or `dump` to inspect stored wall-clock timestamps.
+`describe` lists the leader, its LEO, and the assigned replicas. `dump` shows records stored on one broker. Record tables contain `TOPIC`, `PARTITION`, `BROKER`, `OFFSET`, `KEY`, and `VALUE`. Offsets start at zero independently in each partition. Add `--timestamps` to `consume` or `dump` to inspect stored wall-clock timestamps.
 
 To watch new records as they arrive:
 
@@ -107,7 +115,7 @@ Commands accept `--help`; network requests accept a positive `--timeout` (normal
 
 CLI brokers use `--data-dir ./data` by default, relative to the working directory. Set `--data-dir /path/to/storage` to choose a different root, or `--in-memory` for temporary storage. These two flags cannot be combined. In-process `Broker` zero values and `NewWithClock` still use memory; `NewPersistentWithClock` opens disk storage.
 
-Each partition owns one file:
+Each local partition copy has one file:
 
 ```text
 <data-dir>/broker-<id>/v1.<base32-topic>/<partition>.log
@@ -122,7 +130,7 @@ At startup the broker discovers all saved local partitions, replays records into
 
 If a broker alone restarts while its controller stays running, restart it with the same ID, data directory, and advertised address. Its existing partitions become available without reassignment. For example, stop broker 1 above and rerun its original command; `dump --broker 1` should show the saved records and new appends continue at the previous LEO.
 
-If the controller also restarts, register the same broker IDs and recreate the topics with their original partition counts after all brokers are ready. The controller rebuilds its round-robin ownership metadata; it does not discover topic ownership from disk. Changing the broker set can change placement. Consumer positions must be supplied again using `--from`.
+If the controller also restarts, register the same broker IDs and recreate the topics with their original partition counts and replication factors after all brokers are ready. The controller rebuilds placement from the registered brokers. Changing the broker set can change placement. Consumer positions must be supplied again using `--from`.
 
 A failed or partial write leaves the cache unchanged and blocks further appends to that log until reopening. A complete record can nevertheless survive on disk, so a `storage_error` response from produce has an uncertain outcome. The CLI reports this and does not retry automatically; an explicit retry may duplicate a record. Delayed OS writeback errors may surface later and cannot reliably be reported through the original produce response. Orderly shutdown drains HTTP requests and closes partition files; closing a file does not guarantee pending writes have reached durable storage.
 

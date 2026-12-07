@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"sync/atomic"
 	"testing"
 
@@ -50,8 +51,24 @@ func TestProducerHTTPCluster(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := cc.CreateTopic(ctx, "orders", 6); err != nil {
+	if err := cc.CreateTopic(ctx, "orders", 6, 2); err != nil {
 		t.Fatal(err)
+	}
+	metadata, err := cc.Metadata(ctx)
+	if err != nil || len(metadata.Partitions) != 6 {
+		t.Fatalf("placement: %+v %v", metadata, err)
+	}
+	for i, target := range targets {
+		var want []broker.PartitionState
+		for _, p := range metadata.Partitions {
+			if slices.Contains(p.Replicas, target.ID) {
+				want = append(want, broker.PartitionState{TopicPartition: p.TopicPartition})
+			}
+		}
+		state, err := bc.State(ctx, target)
+		if err != nil || len(want) != 4 || !slices.Equal(state, want) {
+			t.Fatalf("broker %d initial storage = %+v %v, want %+v", i, state, err, want)
+		}
 	}
 	p, err := client.NewProducer(cc, bc)
 	if err != nil {
@@ -92,14 +109,18 @@ func TestProducerHTTPCluster(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(state) != 2 {
+		if len(state) != 4 {
 			t.Fatalf("broker %d has %d partitions", i, len(state))
 		}
 		for _, local := range state {
-			if local.Topic != "orders" || local.Partition%3 != i {
-				t.Fatalf("wrong owner %+v", local)
+			placement := metadata.Partitions[local.Partition]
+			if local.TopicPartition != placement.TopicPartition || !slices.Contains(placement.Replicas, target.ID) {
+				t.Fatalf("wrong replica on broker %d: %+v", i, local)
 			}
-			want := expected[local.Partition]
+			var want []payload
+			if placement.Leader == target.ID {
+				want = expected[local.Partition]
+			}
 			result, err := bc.Fetch(ctx, target, local.TopicPartition, 0, 100)
 			if err != nil {
 				t.Fatal(err)
@@ -174,7 +195,7 @@ func TestProducerHTTPAmbiguousAppend(t *testing.T) {
 	if err := cc.RegisterBroker(ctx, 0, bs.URL); err != nil {
 		t.Fatal(err)
 	}
-	if err := cc.CreateTopic(ctx, "orders", 1); err != nil {
+	if err := cc.CreateTopic(ctx, "orders", 1, 1); err != nil {
 		t.Fatal(err)
 	}
 	p, err := client.NewProducer(cc, bc)

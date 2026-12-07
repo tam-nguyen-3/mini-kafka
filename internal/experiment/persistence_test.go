@@ -96,7 +96,7 @@ func TestBrokerStorageProcessRestart(t *testing.T) {
 			first := storageProcess(t, binary, workDir, addr, ctl.URL, 0, extra...)
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			if err := mc.CreateTopic(ctx, "orders", 1); err != nil {
+			if err := mc.CreateTopic(ctx, "orders", 1, 1); err != nil {
 				t.Fatal(err)
 			}
 			tp := broker.TopicPartition{Topic: "orders"}

@@ -4,3 +4,4 @@
 @media(max-width:760px){main{padding:24px 16px}.masthead{padding:0 16px}.workspace{grid-template-columns:1fr}.intro{display:block}.session-box{flex-direction:row;align-items:center;justify-content:space-between;margin-top:20px}h1{font-size:34px}.brokers{grid-template-columns:1fr}.section-head{flex-wrap:wrap}.compact{flex:1 1 150px}.lane{grid-template-columns:40px 1fr auto;gap:6px;padding:10px}.offset-cell{min-width:24px}footer{display:block}.local{font-size:9px}.panel{padding:16px}.form-row{flex-wrap:wrap}.output .section-head span{font-size:11px}}
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}button:active:not(:disabled){transform:none}}
 @media(forced-colors:active){:root{scrollbar-color:auto}.broker,.lane,.panel{border:1px solid CanvasText}.status{color:CanvasText}}
+.lane-replicas{grid-column:2/-1;color:var(--muted);font:11px var(--mono);white-space:normal;overflow-wrap:anywhere}
