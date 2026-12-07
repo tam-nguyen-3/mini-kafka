@@ -39,6 +39,58 @@ func TestAppendAssignsSequentialOffsetsFromZero(t *testing.T) {
 	}
 }
 
+func TestAppendReplicaOffsets(t *testing.T) {
+	l := NewLog()
+	first := Record{Offset: 0, Timestamp: 10, Key: "key", Value: "first"}
+	if err := l.AppendReplica(first); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		record Record
+		want   error
+	}{
+		{"identical replay", first, nil},
+		{"different timestamp", Record{Offset: 0, Timestamp: 11, Key: "key", Value: "first"}, ErrReplicaConflict},
+		{"gap", Record{Offset: 2}, ErrOffsetOutOfRange},
+		{"negative offset", Record{Offset: -1}, ErrOffsetOutOfRange},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := l.AppendReplica(tc.record); !errors.Is(err, tc.want) {
+				t.Fatalf("AppendReplica = %v, want %v", err, tc.want)
+			}
+			got, next, err := l.ReadFromWithLEO(0, 2)
+			if err != nil || next != 1 || len(got) != 1 || got[0] != first {
+				t.Fatalf("log changed: records=%+v next=%d err=%v", got, next, err)
+			}
+		})
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.AppendReplica(Record{Offset: 1}); !errors.Is(err, ErrClosed) {
+		t.Fatalf("closed log AppendReplica = %v", err)
+	}
+}
+
+func TestConcurrentReplicaReplayAppendsOnce(t *testing.T) {
+	l := NewLog()
+	record := Record{Offset: 0, Timestamp: 7, Value: "copied"}
+	var wg sync.WaitGroup
+	for range 32 {
+		wg.Go(func() {
+			if err := l.AppendReplica(record); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	got, next, err := l.ReadFromWithLEO(0, 32)
+	if err != nil || next != 1 || len(got) != 1 || got[0] != record {
+		t.Fatalf("replay: records=%+v next=%d err=%v", got, next, err)
+	}
+}
+
 func TestReadFromReturnsRecordsInOrder(t *testing.T) {
 	l := newLogWith(t, 5)
 	recs, err := l.ReadFrom(0, 10)

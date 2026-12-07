@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestAssignPartitionPreservesRecords(t *testing.T) {
@@ -130,6 +131,64 @@ func TestBrokerOwnershipAndIsolation(t *testing.T) {
 	}
 	if len(empty.partitions) != 0 {
 		t.Fatal("unowned request created storage")
+	}
+}
+
+func TestBrokerAppendReplicaCopiesLeaderRecords(t *testing.T) {
+	leader, err := NewWithClock(0, func() time.Time { return time.UnixMilli(-10) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	var followerClockCalls int
+	follower, err := NewWithClock(1, func() time.Time {
+		followerClockCalls++
+		return time.UnixMilli(500)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tp := TopicPartition{Topic: "orders"}
+	placement := PartitionMetadata{TopicPartition: tp, Leader: leader.ID, Replicas: []BrokerID{leader.ID, follower.ID}}
+	for _, b := range []*Broker{leader, follower} {
+		if err := b.AssignPartition(placement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := leader.AppendReplica(tp, leader.ID, Record{}); !errors.Is(err, ErrReplicaAssignment) {
+		t.Fatalf("replica append on leader = %v", err)
+	}
+	if err := follower.AppendReplica(tp, follower.ID, Record{}); !errors.Is(err, ErrReplicaAssignment) {
+		t.Fatalf("replica append from wrong broker = %v", err)
+	}
+	if err := follower.AppendReplica(TopicPartition{Topic: "missing"}, leader.ID, Record{}); !errors.Is(err, ErrUnknownTopicOrPartition) {
+		t.Fatalf("replica append to missing partition = %v", err)
+	}
+	if _, err := follower.Produce(tp, "key", "rejected"); !errors.Is(err, ErrNotLeader) {
+		t.Fatalf("produce to follower = %v", err)
+	}
+	for i, value := range []string{"first", "second"} {
+		if offset, err := leader.Produce(tp, "key", value); err != nil || offset != int64(i) {
+			t.Fatalf("leader produce = %d, %v, want offset %d", offset, err, i)
+		}
+	}
+	want, err := leader.FetchWithLEO(tp, 0, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range want.Records {
+		if err := follower.AppendReplica(tp, leader.ID, record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := follower.FetchWithLEO(tp, 0, 2)
+	if err != nil || !reflect.DeepEqual(got, want) || followerClockCalls != 0 {
+		t.Fatalf("follower = %+v, %v, clock calls=%d; want %+v", got, err, followerClockCalls, want)
+	}
+	if err := follower.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := follower.AppendReplica(tp, leader.ID, Record{Offset: 2}); !errors.Is(err, ErrClosed) {
+		t.Fatalf("replica append to closed broker = %v", err)
 	}
 }
 

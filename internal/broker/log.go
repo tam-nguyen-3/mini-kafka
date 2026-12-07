@@ -16,6 +16,8 @@ import (
 var (
 	// ErrOffsetOutOfRange indicates an offset is negative or past the log-end offset.
 	ErrOffsetOutOfRange = errors.New("offset out of range")
+	// ErrReplicaConflict indicates that the given offset holds a different record.
+	ErrReplicaConflict = errors.New("conflicting replica record")
 	// ErrInvalidMaxRecords indicates a read limit is less than one.
 	ErrInvalidMaxRecords = errors.New("maxRecords must be at least 1")
 	// ErrStorage wraps disk failures. An append failure can have an uncertain outcome.
@@ -170,11 +172,8 @@ func syncDirectory(path string) error {
 func (l *Log) Append(key, value string) (Record, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.closed {
-		return Record{}, ErrClosed
-	}
-	if l.failed != nil {
-		return Record{}, l.failed
+	if err := l.checkWritableLocked(); err != nil {
+		return Record{}, err
 	}
 
 	now := l.now
@@ -183,10 +182,47 @@ func (l *Log) Append(key, value string) (Record, error) {
 	}
 	record := Record{Key: key, Value: value, Timestamp: now().UnixMilli()}
 	record.Offset = int64(len(l.records))
+	if err := l.appendLocked(record); err != nil {
+		return Record{}, err
+	}
+	return record, nil
+}
+
+// AppendReplica stores a leader record at its original offset. Replaying an
+// identical record succeeds without appending it again.
+func (l *Log) AppendReplica(record Record) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err := l.checkWritableLocked(); err != nil {
+		return err
+	}
+
+	next := int64(len(l.records))
+	if record.Offset < 0 || record.Offset > next {
+		return fmt.Errorf("%w: replica offset %d, log end offset %d", ErrOffsetOutOfRange, record.Offset, next)
+	}
+	if record.Offset < next {
+		if l.records[record.Offset] == record {
+			return nil
+		}
+		return fmt.Errorf("%w: offset %d", ErrReplicaConflict, record.Offset)
+	}
+	return l.appendLocked(record)
+}
+
+func (l *Log) checkWritableLocked() error {
+	if l.closed {
+		return ErrClosed
+	}
+	return l.failed
+}
+
+// appendLocked persists a record at the log end before adding it to the cache.
+func (l *Log) appendLocked(record Record) error {
 	if l.file != nil {
 		data, err := json.Marshal(record)
 		if err != nil {
-			return Record{}, err
+			return err
 		}
 		data = append(data, '\n')
 		n, err := l.file.Write(data)
@@ -195,11 +231,11 @@ func (l *Log) Append(key, value string) (Record, error) {
 		}
 		if err != nil {
 			l.failed = fmt.Errorf("%w: append outcome may be unknown; reopen log before writing again: %w", ErrStorage, err)
-			return Record{}, l.failed
+			return l.failed
 		}
 	}
 	l.records = append(l.records, record)
-	return record, nil
+	return nil
 }
 
 // Close releases the file, serializing with appends. Cached reads remain valid.

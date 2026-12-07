@@ -82,6 +82,49 @@ func TestPersistentLogReplay(t *testing.T) {
 	}
 }
 
+func TestPersistentReplicaAppendReplay(t *testing.T) {
+	dir := t.TempDir()
+	follower := persistentBroker(t, 1, dir)
+	tp := TopicPartition{Topic: "orders"}
+	placement := PartitionMetadata{TopicPartition: tp, Leader: 0, Replicas: []BrokerID{0, follower.ID}}
+	if err := follower.AssignPartition(placement); err != nil {
+		t.Fatal(err)
+	}
+	first := Record{Offset: 0, Timestamp: -42, Key: "key\n", Value: "日本語"}
+	if err := follower.AppendReplica(tp, placement.Leader, first); err != nil {
+		t.Fatal(err)
+	}
+	if err := follower.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	follower = persistentBroker(t, 1, dir)
+	got, err := follower.FetchWithLEO(tp, 0, 2)
+	if err != nil || got.LogEndOffset != 1 || !reflect.DeepEqual(got.Records, []Record{first}) {
+		t.Fatalf("recovered replica = %+v, %v", got, err)
+	}
+	second := Record{Offset: 1, Timestamp: -50, Value: "next"}
+	if err := follower.AppendReplica(tp, placement.Leader, second); !errors.Is(err, ErrReplicaAssignment) {
+		t.Fatalf("replica append before assignment recovery = %v", err)
+	}
+	if err := follower.RestoreMetadata(ClusterMetadata{Partitions: []PartitionMetadata{placement}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range []Record{first, second} {
+		if err := follower.AppendReplica(tp, placement.Leader, record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := follower.Close(); err != nil {
+		t.Fatal(err)
+	}
+	follower = persistentBroker(t, 1, dir)
+	got, err = follower.FetchWithLEO(tp, 0, 3)
+	if err != nil || got.LogEndOffset != 2 || !reflect.DeepEqual(got.Records, []Record{first, second}) {
+		t.Fatalf("recovered replica after appending = %+v, %v", got, err)
+	}
+}
+
 func TestPersistentLogRepairsOnlyUnterminatedTail(t *testing.T) {
 	first, _ := json.Marshal(Record{Offset: 0, Timestamp: 12, Key: "k", Value: "v"})
 	for _, tail := range []string{`{"offset":1`, `{"offset":1,"timestamp":9,"key":"","value":"complete but no newline"}`} {
@@ -149,7 +192,8 @@ func TestPersistentAppendWriteFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	l.file = readOnly
-	_, writeErr := l.Append("key", "must fail")
+	nextRecord := Record{Offset: 1, Key: "key", Value: "must fail"}
+	writeErr := l.AppendReplica(nextRecord)
 	if !errors.Is(writeErr, ErrStorage) || l.Len() != 1 || l.NextOffset() != 1 {
 		t.Fatalf("failed append changed cache: %v", writeErr)
 	}
@@ -169,6 +213,9 @@ func TestPersistentAppendWriteFailure(t *testing.T) {
 	l.file = writable
 	if _, err := l.Append("next", "must remain blocked"); err != writeErr {
 		t.Fatalf("failed log accepted another append: %v", err)
+	}
+	if err := l.AppendReplica(nextRecord); err != writeErr {
+		t.Fatalf("failed log accepted replica retry: %v", err)
 	}
 	if got, err := l.ReadFrom(0, 10); err != nil || !reflect.DeepEqual(got, []Record{want}) {
 		t.Fatalf("failed append changed cached records: %+v %v", got, err)

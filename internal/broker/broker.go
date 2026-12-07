@@ -15,6 +15,9 @@ var ErrUnknownTopicOrPartition = errors.New("unknown topic or partition")
 // ErrNotLeader is a definite refusal to append to a local copy.
 var ErrNotLeader = errors.New("broker is not the partition leader")
 
+// ErrReplicaAssignment indicates a replica append inconsistent with local placement.
+var ErrReplicaAssignment = errors.New("replica append does not match follower assignment")
+
 // ErrAssignmentConflict indicates a different placement for an assigned local log.
 var ErrAssignmentConflict = errors.New("partition already has a different assignment")
 
@@ -169,6 +172,26 @@ func (b *Broker) Produce(tp TopicPartition, key, value string) (int64, error) {
 		return 0, fmt.Errorf("produce %s: %w", tp, err)
 	}
 	return record.Offset, nil
+}
+
+// AppendReplica applies a record fetched from source to a local follower log.
+func (b *Broker) AppendReplica(tp TopicPartition, source BrokerID, record Record) error {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed {
+		return ErrClosed
+	}
+	p, exists := b.partitions[tp]
+	if !exists {
+		return fmt.Errorf("%w: %s", ErrUnknownTopicOrPartition, tp)
+	}
+	if p.metadata == nil || p.metadata.Leader == b.ID || p.metadata.Leader != source {
+		return fmt.Errorf("%w: %s from broker %d on broker %d", ErrReplicaAssignment, tp, source, b.ID)
+	}
+	if err := p.AppendReplica(record); err != nil {
+		return fmt.Errorf("append replica %s: %w", tp, err)
+	}
+	return nil
 }
 
 // Fetch returns a copy of up to maxRecords records starting at offset.

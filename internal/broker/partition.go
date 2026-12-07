@@ -26,6 +26,11 @@ func (p *Partition) Append(key, value string) (Record, error) {
 	return p.Log.Append(key, value)
 }
 
+// AppendReplica stores a record using the leader's offset and timestamp.
+func (p *Partition) AppendReplica(record Record) error {
+	return p.Log.AppendReplica(record)
+}
+
 // Close releases the log. Only the first call can return a close error.
 func (p *Partition) Close() error { return p.Log.Close() }
 
