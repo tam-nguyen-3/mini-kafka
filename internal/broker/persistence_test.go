@@ -224,14 +224,14 @@ func TestPersistentBrokerDiscoveryAndIsolation(t *testing.T) {
 	topic := "../orders/日本語"
 	partitions := []TopicPartition{{topic, 0}, {topic, 1}, {"payments", 0}}
 	for _, tp := range partitions {
-		if err := b.AssignPartition(tp); err != nil {
+		if err := b.AssignPartition(singleReplica(tp, b.ID)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if _, err := b.Produce(partitions[0], "k", "v"); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.AssignPartition(partitions[0]); err != nil {
+	if err := b.AssignPartition(singleReplica(partitions[0], b.ID)); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "broker-1", topicDirectoryName(topic), "0.log")
@@ -249,6 +249,9 @@ func TestPersistentBrokerDiscoveryAndIsolation(t *testing.T) {
 	if err != nil || len(got) != 1 || got[0].Timestamp != -123 || got[0].Value != "v" {
 		t.Fatalf("discovered records = %+v %v", got, err)
 	}
+	if err := b.RestoreMetadata(ClusterMetadata{Partitions: []PartitionMetadata{singleReplica(partitions[0], b.ID)}}); err != nil {
+		t.Fatal(err)
+	}
 	if offset, err := b.Produce(partitions[0], "", "next"); err != nil || offset != 1 {
 		t.Fatalf("continued offset = %d %v", offset, err)
 	}
@@ -261,7 +264,7 @@ func TestPersistentBrokerDiscoveryAndIsolation(t *testing.T) {
 	if len(other.State()) != 0 {
 		t.Fatal("broker directories shared state")
 	}
-	if err := other.AssignPartition(partitions[0]); err != nil {
+	if err := other.AssignPartition(singleReplica(partitions[0], other.ID)); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := other.Fetch(partitions[0], 0, 10); err != nil || len(got) != 0 {
@@ -280,7 +283,7 @@ func TestPersistentBrokerFailedAssignmentAndDiscovery(t *testing.T) {
 	if err := os.WriteFile(path, []byte("broken\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.AssignPartition(tp); !errors.Is(err, ErrStorage) || len(b.State()) != 0 {
+	if err := b.AssignPartition(singleReplica(tp, b.ID)); !errors.Is(err, ErrStorage) || len(b.State()) != 0 {
 		t.Fatalf("failed assignment published partition: %v", err)
 	}
 	if err := b.Close(); err != nil {
@@ -314,7 +317,7 @@ func TestPersistentBrokerRecoversTopicsWithCaseCollidingLegacyPaths(t *testing.T
 		t.Fatalf("topic directory collision: %q and %q", first, second)
 	}
 	for _, tp := range topics {
-		if err := b.AssignPartition(tp); err != nil {
+		if err := b.AssignPartition(singleReplica(tp, b.ID)); err != nil {
 			t.Fatal(err)
 		}
 		if offset, err := b.Produce(tp, "key", tp.Topic); err != nil || offset != 0 {
@@ -325,6 +328,9 @@ func TestPersistentBrokerRecoversTopicsWithCaseCollidingLegacyPaths(t *testing.T
 		t.Fatal(err)
 	}
 	b = persistentBroker(t, 1, dir)
+	if err := b.RestoreMetadata(ClusterMetadata{Partitions: []PartitionMetadata{singleReplica(topics[0], 1), singleReplica(topics[1], 1)}}); err != nil {
+		t.Fatal(err)
+	}
 	for _, tp := range topics {
 		want := []Record{{Offset: 0, Timestamp: -123, Key: "key", Value: tp.Topic}}
 		if got, err := b.Fetch(tp, 0, 10); err != nil || !reflect.DeepEqual(got, want) {
@@ -397,7 +403,7 @@ func TestStorageCloseAndErrorPropagation(t *testing.T) {
 	defer b.Close()
 	for id := range 2 {
 		tp := TopicPartition{Topic: "orders", Partition: id}
-		if err := b.AssignPartition(tp); err != nil {
+		if err := b.AssignPartition(singleReplica(tp, b.ID)); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := b.Produce(tp, "k", "cached"); err != nil {
@@ -432,7 +438,7 @@ func TestStorageCloseAndErrorPropagation(t *testing.T) {
 		t.Fatal("repeated broker close changed result")
 	}
 	tp := TopicPartition{Topic: "orders"}
-	if err := b.AssignPartition(tp); !errors.Is(err, ErrClosed) {
+	if err := b.AssignPartition(singleReplica(tp, b.ID)); !errors.Is(err, ErrClosed) {
 		t.Fatal(err)
 	}
 	if _, err := b.Produce(tp, "", ""); !errors.Is(err, ErrClosed) {
@@ -457,7 +463,7 @@ func TestBrokerPropagatesAppendFailure(t *testing.T) {
 	}
 	defer b.Close()
 	tp := TopicPartition{Topic: "x"}
-	if err := b.AssignPartition(tp); err != nil {
+	if err := b.AssignPartition(singleReplica(tp, b.ID)); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.partitions[tp].Log.file.Close(); err != nil {
@@ -549,5 +555,61 @@ func TestPersistentConstructorErrors(t *testing.T) {
 	}
 	if _, err := OpenLog(filepath.Join(path, "0.log")); !errors.Is(err, ErrStorage) {
 		t.Fatalf("log parent is a file = %v", err)
+	}
+}
+
+func TestRecoveredReplicaWriteAuthority(t *testing.T) {
+	dir := t.TempDir()
+	b := persistentBroker(t, 0, dir)
+	leader := singleReplica(TopicPartition{Topic: "orders", Partition: 0}, 0)
+	follower := PartitionMetadata{TopicPartition: TopicPartition{Topic: "orders", Partition: 1}, Leader: 1, Replicas: []BrokerID{1, 0}}
+	orphan := singleReplica(TopicPartition{Topic: "orphan"}, 0)
+	for _, m := range []PartitionMetadata{leader, follower, orphan} {
+		if err := b.AssignPartition(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := b.Produce(leader.TopicPartition, "", "first"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b = persistentBroker(t, 0, dir)
+	reject := func(tp TopicPartition) {
+		t.Helper()
+		if _, err := b.Produce(tp, "", "refused"); !errors.Is(err, ErrNotLeader) {
+			t.Fatalf("produce %s: %v", tp, err)
+		}
+	}
+	for _, m := range []PartitionMetadata{leader, follower, orphan} {
+		reject(m.TopicPartition)
+	}
+	// A live assignment can arrive while the startup snapshot is in flight.
+	if err := b.AssignPartition(follower); err != nil {
+		t.Fatal(err)
+	}
+	stale := singleReplica(follower.TopicPartition, 0)
+	if err := b.RestoreMetadata(ClusterMetadata{Partitions: []PartitionMetadata{leader, stale}}); err != nil {
+		t.Fatal(err)
+	}
+	if off, err := b.Produce(leader.TopicPartition, "", "next"); off != 1 || err != nil {
+		t.Fatalf("recovered leader: %d %v", off, err)
+	}
+	if err := b.AssignPartition(stale); !errors.Is(err, ErrAssignmentConflict) {
+		t.Fatalf("conflicting assignment: %v", err)
+	}
+	// Changing the caller's replica slice must not alter the cached assignment.
+	follower.Replicas[0] = 7
+	if got := b.partitions[follower.TopicPartition].metadata.Replicas[0]; got != 1 {
+		t.Fatalf("cached replica changed to %d", got)
+	}
+	reject(follower.TopicPartition)
+	reject(orphan.TopicPartition)
+	for _, tp := range []TopicPartition{follower.TopicPartition, orphan.TopicPartition} {
+		result, err := b.FetchWithLEO(tp, 0, 1)
+		if err != nil || len(result.Records) != 0 || result.LogEndOffset != 0 {
+			t.Fatalf("rejected write changed %s: %+v %v", tp, result, err)
+		}
 	}
 }

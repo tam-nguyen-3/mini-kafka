@@ -1,5 +1,7 @@
 package broker
 
+import "fmt"
+
 // BrokerID identifies a broker independently of its network address.
 type BrokerID int
 
@@ -15,6 +17,23 @@ type PartitionMetadata struct {
 	TopicPartition
 	Leader   BrokerID   `json:"leader"`
 	Replicas []BrokerID `json:"replicas"`
+}
+
+func (m PartitionMetadata) validateFor(id BrokerID) error {
+	if len(m.Replicas) == 0 || m.Replicas[0] != m.Leader {
+		return fmt.Errorf("%w: %s must list its leader first", ErrInvalidPlacement, m.TopicPartition)
+	}
+	seen := make(map[BrokerID]bool, len(m.Replicas))
+	for _, replica := range m.Replicas {
+		if seen[replica] {
+			return fmt.Errorf("%w: duplicate broker %d for %s", ErrInvalidPlacement, replica, m.TopicPartition)
+		}
+		seen[replica] = true
+	}
+	if !seen[id] {
+		return fmt.Errorf("%w: broker %d is outside the replica set for %s", ErrInvalidPlacement, id, m.TopicPartition)
+	}
+	return nil
 }
 
 // ClusterMetadata describes brokers and partition placement without holding

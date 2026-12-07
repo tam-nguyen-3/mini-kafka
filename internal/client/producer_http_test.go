@@ -63,6 +63,13 @@ func TestProducerHTTPCluster(t *testing.T) {
 		for _, p := range metadata.Partitions {
 			if slices.Contains(p.Replicas, target.ID) {
 				want = append(want, broker.PartitionState{TopicPartition: p.TopicPartition})
+				if target.ID != p.Leader {
+					_, err := bc.Produce(ctx, target, p.TopicPartition, "", "follower write")
+					var remote *transport.RemoteError
+					if !errors.Is(err, broker.ErrNotLeader) || !errors.As(err, &remote) || remote.StatusCode != http.StatusConflict || remote.Code != protocol.CodeNotLeader {
+						t.Fatalf("follower produce: %v", err)
+					}
+				}
 			}
 		}
 		state, err := bc.State(ctx, target)

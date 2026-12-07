@@ -350,7 +350,7 @@ func (r *runner) restart(ctx context.Context, original broker.ClusterMetadata) e
 	}
 	for _, p := range original.Partitions {
 		if p.Leader == 1 {
-			if err = r.bc.AssignPartition(ctx, r.targets[0], p.TopicPartition); err != nil {
+			if err = r.bc.AssignPartition(ctx, r.targets[0], p); err != nil {
 				return err
 			}
 		}

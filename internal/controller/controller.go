@@ -40,7 +40,7 @@ var (
 // BrokerClient assigns storage for a topic partition. Repeated assignments are idempotent.
 // Network implementations must also bound their waits with finite timeouts.
 type BrokerClient interface {
-	AssignPartition(ctx context.Context, target broker.BrokerInfo, tp broker.TopicPartition) error
+	AssignPartition(ctx context.Context, target broker.BrokerInfo, placement broker.PartitionMetadata) error
 }
 
 type partitionAssignment struct {
@@ -130,16 +130,6 @@ func (c *Controller) CreateTopic(ctx context.Context, name string, numPartitions
 	if err != nil {
 		return err
 	}
-	for _, a := range plan.partitions {
-		for _, target := range a.replicas {
-			if err := ctx.Err(); err != nil {
-				return fmt.Errorf("assign %s to broker %d: %w", a.tp, target.ID, err)
-			}
-			if err := c.client.AssignPartition(ctx, target, a.tp); err != nil {
-				return fmt.Errorf("assign %s to broker %d: %w", a.tp, target.ID, err)
-			}
-		}
-	}
 	partitions := make([]broker.PartitionMetadata, len(plan.partitions))
 	for i, a := range plan.partitions {
 		ids := make([]broker.BrokerID, len(a.replicas))
@@ -147,6 +137,14 @@ func (c *Controller) CreateTopic(ctx context.Context, name string, numPartitions
 			ids[j] = target.ID
 		}
 		partitions[i] = broker.PartitionMetadata{TopicPartition: a.tp, Leader: ids[0], Replicas: ids}
+		for _, target := range a.replicas {
+			if err := ctx.Err(); err != nil {
+				return fmt.Errorf("assign %s to broker %d: %w", a.tp, target.ID, err)
+			}
+			if err := c.client.AssignPartition(ctx, target, partitions[i]); err != nil {
+				return fmt.Errorf("assign %s to broker %d: %w", a.tp, target.ID, err)
+			}
+		}
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()

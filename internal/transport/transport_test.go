@@ -45,7 +45,7 @@ func TestPersistentHTTPRecoveryAndAssignmentFailure(t *testing.T) {
 	target := broker.BrokerInfo{ID: 1, Addr: s.URL}
 	tp := broker.TopicPartition{Topic: "orders"}
 	ctx := context.Background()
-	if err := c.AssignPartition(ctx, target, tp); err != nil {
+	if err := c.AssignPartition(ctx, target, singleReplica(tp, target.ID)); err != nil {
 		t.Fatal(err)
 	}
 	if offset, err := c.Produce(ctx, target, tp, "k", "survives"); err != nil || offset != 0 {
@@ -64,6 +64,9 @@ func TestPersistentHTTPRecoveryAndAssignmentFailure(t *testing.T) {
 	if err != nil || got.LogEndOffset != 1 || len(got.Records) != 1 || got.Records[0].Value != "survives" {
 		t.Fatalf("HTTP recovery = %+v %v", got, err)
 	}
+	if err := b.RestoreMetadata(broker.ClusterMetadata{Partitions: []broker.PartitionMetadata{singleReplica(tp, target.ID)}}); err != nil {
+		t.Fatal(err)
+	}
 	if offset, err := c.Produce(ctx, target, tp, "k", "next"); err != nil || offset != 1 {
 		t.Fatalf("continued offset = %d %v", offset, err)
 	}
@@ -75,7 +78,7 @@ func TestPersistentHTTPRecoveryAndAssignmentFailure(t *testing.T) {
 	if err := os.WriteFile(path, []byte("corrupt\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	err = c.AssignPartition(ctx, target, broken)
+	err = c.AssignPartition(ctx, target, singleReplica(broken, target.ID))
 	var remote *RemoteError
 	if !errors.Is(err, broker.ErrStorage) || !errors.As(err, &remote) || remote.Code != protocol.CodeStorageError || remote.StatusCode != 500 {
 		t.Fatalf("storage error not propagated: %v", err)
@@ -159,7 +162,7 @@ func TestClusterHTTPRoundTrip(t *testing.T) {
 				t.Fatalf("produce=%d %v", off, err)
 			}
 		}
-		if err := bc.AssignPartition(ctx, target, p.TopicPartition); err != nil {
+		if err := bc.AssignPartition(ctx, target, p); err != nil {
 			t.Fatal(err)
 		}
 		result, err := bc.Fetch(ctx, target, p.TopicPartition, 0, math.MaxInt)
@@ -199,7 +202,7 @@ func TestHTTPDomainErrors(t *testing.T) {
 	bc := brokerClient(t, 0)
 	b := &broker.Broker{}
 	tp := broker.TopicPartition{Topic: "t"}
-	if err := b.AssignPartition(tp); err != nil {
+	if err := b.AssignPartition(broker.PartitionMetadata{TopicPartition: tp, Leader: b.ID, Replicas: []broker.BrokerID{b.ID}}); err != nil {
 		t.Fatal(err)
 	}
 	bs := httptest.NewServer(NewBrokerServer(b))
@@ -311,12 +314,17 @@ func TestInvalidRequests(t *testing.T) {
 		status                    int
 		code                      protocol.ErrorCode
 	}{
+		{"missing leader", bh, "POST", "/partitions", `{"topic":"t","partition":0,"replicas":[0]}`, "application/json", 400, protocol.CodeInvalidRequest},
+		{"missing replicas", bh, "POST", "/partitions", `{"topic":"t","partition":0,"leader":0}`, "application/json", 400, protocol.CodeInvalidRequest},
+		{"wrong leader", bh, "POST", "/partitions", `{"topic":"t","partition":0,"leader":1,"replicas":[0,1]}`, "application/json", 400, protocol.CodeInvalidPlacement},
+		{"duplicate replica", bh, "POST", "/partitions", `{"topic":"t","partition":0,"leader":0,"replicas":[0,0]}`, "application/json", 400, protocol.CodeInvalidPlacement},
+		{"wrong target", bh, "POST", "/partitions", `{"topic":"t","partition":0,"leader":1,"replicas":[1]}`, "application/json", 400, protocol.CodeInvalidPlacement},
 		{"missing partition", bh, "POST", "/partitions", `{"topic":"t"}`, "application/json", 400, protocol.CodeInvalidRequest},
 		{"null partition", bh, "POST", "/partitions", `{"topic":"t","partition":null}`, "application/json", 400, protocol.CodeInvalidRequest},
 		{"wrong type", bh, "POST", "/partitions", `{"topic":"t","partition":"0"}`, "application/json", 400, protocol.CodeInvalidRequest},
 		{"overflow", bh, "POST", "/partitions", `{"topic":"t","partition":999999999999999999999999}`, "application/json", 400, protocol.CodeInvalidRequest},
 		{"negative partition", bh, "POST", "/partitions", `{"topic":"t","partition":-1}`, "application/json", 400, protocol.CodeInvalidRequest},
-		{"blank topic", bh, "POST", "/partitions", `{"topic":" ","partition":0}`, "application/json", 400, protocol.CodeInvalidTopicName},
+		{"blank topic", bh, "POST", "/partitions", `{"topic":" ","partition":0,"leader":0,"replicas":[0]}`, "application/json", 400, protocol.CodeInvalidTopicName},
 		{"unknown field", bh, "POST", "/partitions", `{"topic":"t","partition":0,"extra":1}`, "application/json", 400, protocol.CodeInvalidRequest},
 		{"trailing object", bh, "POST", "/partitions", `{"topic":"t","partition":0} {}`, "application/json", 400, protocol.CodeInvalidRequest},
 		{"array", bh, "POST", "/partitions", `[]`, "application/json", 400, protocol.CodeInvalidRequest},
@@ -462,7 +470,7 @@ func TestCancellationAndTimeout(t *testing.T) {
 	tp := broker.TopicPartition{Topic: "t"}
 	c := brokerClient(t, 50*time.Millisecond)
 	start := time.Now()
-	err := c.AssignPartition(context.Background(), target, tp)
+	err := c.AssignPartition(context.Background(), target, singleReplica(tp, target.ID))
 	requireError(t, err, context.DeadlineExceeded)
 	if time.Since(start) > 2*time.Second {
 		t.Fatal("client timeout was not bounded")
@@ -476,7 +484,7 @@ func TestCancellationAndTimeout(t *testing.T) {
 	c = brokerClient(t, 5*time.Second)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- c.AssignPartition(ctx, target, tp) }()
+	go func() { done <- c.AssignPartition(ctx, target, singleReplica(tp, target.ID)) }()
 	<-entered
 	cancel()
 	requireError(t, <-done, context.Canceled)
@@ -488,7 +496,7 @@ func TestCancellationAndTimeout(t *testing.T) {
 	// A shorter caller deadline wins over the client's five-second bound.
 	ctx, cancel = context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	err = c.AssignPartition(ctx, target, tp)
+	err = c.AssignPartition(ctx, target, singleReplica(tp, target.ID))
 	requireError(t, err, context.DeadlineExceeded)
 	select {
 	case <-canceled:
@@ -497,14 +505,14 @@ func TestCancellationAndTimeout(t *testing.T) {
 	}
 	pre, cancelPre := context.WithCancel(context.Background())
 	cancelPre()
-	requireError(t, c.AssignPartition(pre, target, tp), context.Canceled)
+	requireError(t, c.AssignPartition(pre, target, singleReplica(tp, target.ID)), context.Canceled)
 }
 
 func TestDroppedProduceResponseDoesNotRetry(t *testing.T) {
 	var calls atomic.Int32
 	b := &broker.Broker{}
 	tp := broker.TopicPartition{Topic: "t"}
-	if err := b.AssignPartition(tp); err != nil {
+	if err := b.AssignPartition(broker.PartitionMetadata{TopicPartition: tp, Leader: b.ID, Replicas: []broker.BrokerID{b.ID}}); err != nil {
 		t.Fatal(err)
 	}
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -582,7 +590,7 @@ func TestPartialCreateRetryOverHTTP(t *testing.T) {
 		t.Fatalf("missing orphan storage: %+v %+v", b0.State(), b1.State())
 	}
 	tp := broker.TopicPartition{Topic: "orders", Partition: 0}
-	if _, err := bc.Produce(ctx, broker.BrokerInfo{Addr: s1.URL}, tp, "k", "survives replay"); err != nil {
+	if _, err := bc.Produce(ctx, broker.BrokerInfo{Addr: s0.URL}, tp, "k", "survives replay"); err != nil {
 		t.Fatal(err)
 	}
 	requireError(t, cc.CreateTopic(ctx, "orders", 5, 2), controller.ErrPendingTopicConflict)
@@ -610,7 +618,7 @@ func TestPartialCreateRetryOverHTTP(t *testing.T) {
 	if len(b0.State()) != 4 || len(b1.State()) != 4 {
 		t.Fatalf("missing replica storage after retry: %+v %+v", b0.State(), b1.State())
 	}
-	records, err := bc.Fetch(ctx, broker.BrokerInfo{Addr: s1.URL}, tp, 0, 1)
+	records, err := bc.Fetch(ctx, broker.BrokerInfo{Addr: s0.URL}, tp, 0, 1)
 	if err != nil || len(records.Records) != 1 || records.Records[0].Value != "survives replay" {
 		t.Fatalf("replay lost records: %+v %v", records, err)
 	}
@@ -624,7 +632,7 @@ func TestConcurrentHTTPClients(t *testing.T) {
 	c := brokerClient(t, 0)
 	target := broker.BrokerInfo{Addr: s.URL}
 	ctx := context.Background()
-	if err := c.AssignPartition(ctx, target, tp); err != nil {
+	if err := c.AssignPartition(ctx, target, singleReplica(tp, target.ID)); err != nil {
 		t.Fatal(err)
 	}
 	const count = 40
@@ -719,4 +727,8 @@ func TestCreateCancellationReachesAssignment(t *testing.T) {
 	if len(c.Metadata().Partitions) != 1 || len(b.State()) != 1 {
 		t.Fatal("retry failed to publish")
 	}
+}
+
+func singleReplica(tp broker.TopicPartition, id broker.BrokerID) broker.PartitionMetadata {
+	return broker.PartitionMetadata{TopicPartition: tp, Leader: id, Replicas: []broker.BrokerID{id}}
 }

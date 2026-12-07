@@ -1,8 +1,9 @@
 package broker
 
 type Partition struct {
-	ID  int
-	Log *Log
+	ID       int
+	Log      *Log
+	metadata *PartitionMetadata // protected by the owning broker's mutex
 }
 
 func NewPartition(id int) *Partition {

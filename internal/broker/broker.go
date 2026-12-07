@@ -3,6 +3,7 @@ package broker
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -10,6 +11,15 @@ import (
 
 // ErrUnknownTopicOrPartition indicates that this broker does not host a partition.
 var ErrUnknownTopicOrPartition = errors.New("unknown topic or partition")
+
+// ErrNotLeader is a definite refusal to append to a local copy.
+var ErrNotLeader = errors.New("broker is not the partition leader")
+
+// ErrAssignmentConflict indicates a different placement for an assigned local log.
+var ErrAssignmentConflict = errors.New("partition already has a different assignment")
+
+// ErrInvalidPlacement indicates a replica set that cannot be installed on this broker.
+var ErrInvalidPlacement = errors.New("invalid partition placement")
 
 // ErrInvalidClock indicates a missing record timestamp source.
 var ErrInvalidClock = errors.New("record clock must not be nil")
@@ -37,36 +47,84 @@ func NewWithClock(id BrokerID, now func() time.Time) (*Broker, error) {
 	return &Broker{ID: id, now: now}, nil
 }
 
-// AssignPartition creates local storage if tp is not already hosted.
-// Repeated assignments preserve existing records. It is safe for concurrent use.
-// Persistent storage must open successfully before the partition is published.
-func (b *Broker) AssignPartition(tp TopicPartition) error {
+// AssignPartition installs controller placement after opening local storage.
+func (b *Broker) AssignPartition(m PartitionMetadata) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed {
 		return ErrClosed
 	}
+	if err := m.validateFor(b.ID); err != nil {
+		return err
+	}
+	p, err := b.openPartition(m.TopicPartition)
+	if err != nil {
+		return err
+	}
+	if p.metadata != nil {
+		if p.metadata.Leader != m.Leader || !slices.Equal(p.metadata.Replicas, m.Replicas) {
+			return fmt.Errorf("%w: %s", ErrAssignmentConflict, m.TopicPartition)
+		}
+		return nil
+	}
+	m.Replicas = slices.Clone(m.Replicas)
+	p.metadata = &m
+	return nil
+}
 
+// RestoreMetadata applies published placements to recovered, unassigned logs.
+// A live assignment received during startup takes precedence.
+func (b *Broker) RestoreMetadata(snapshot ClusterMetadata) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return ErrClosed
+	}
+	updates := make(map[*Partition]*PartitionMetadata)
+	for _, m := range snapshot.Partitions {
+		p := b.partitions[m.TopicPartition]
+		if p == nil || p.metadata != nil || !slices.Contains(m.Replicas, b.ID) {
+			continue
+		}
+		if err := m.validateFor(b.ID); err != nil {
+			return err
+		}
+		m.Replicas = slices.Clone(m.Replicas)
+		if _, exists := updates[p]; exists {
+			return fmt.Errorf("%w: duplicate placement for %s", ErrInvalidPlacement, m.TopicPartition)
+		}
+		updates[p] = &m
+	}
+	for p, metadata := range updates {
+		p.metadata = metadata
+	}
+	return nil
+}
+
+// openPartition requires exclusive access to the broker.
+func (b *Broker) openPartition(tp TopicPartition) (*Partition, error) {
+	if p := b.partitions[tp]; p != nil {
+		return p, nil
+	}
+	var p *Partition
+	if b.dataDir == "" {
+		p = NewPartition(tp.Partition)
+	} else {
+		path, err := b.partitionPath(tp)
+		if err != nil {
+			return nil, err
+		}
+		p, err = OpenPartition(tp.Partition, path)
+		if err != nil {
+			return nil, err
+		}
+	}
+	p.Log.now = b.now
 	if b.partitions == nil {
 		b.partitions = make(map[TopicPartition]*Partition)
 	}
-	if _, exists := b.partitions[tp]; exists {
-		return nil
-	}
-	partition := NewPartition(tp.Partition)
-	if b.dataDir != "" {
-		path, err := b.partitionPath(tp)
-		if err != nil {
-			return err
-		}
-		partition, err = OpenPartition(tp.Partition, path)
-		if err != nil {
-			return err
-		}
-	}
-	partition.Log.now = b.now
-	b.partitions[tp] = partition
-	return nil
+	b.partitions[tp] = p
+	return p, nil
 }
 
 // Close rejects new writes and assignments and closes every partition. Reads
@@ -89,7 +147,7 @@ func (b *Broker) Close() error {
 	return b.closeErr
 }
 
-// Produce appends to a hosted partition and returns its assigned offset.
+// Produce appends to a partition led by this broker and returns its assigned offset.
 // It returns an error wrapping ErrUnknownTopicOrPartition if tp is not hosted.
 // Storage and lifecycle failures propagate from the partition's log.
 func (b *Broker) Produce(tp TopicPartition, key, value string) (int64, error) {
@@ -103,6 +161,9 @@ func (b *Broker) Produce(tp TopicPartition, key, value string) (int64, error) {
 		return 0, fmt.Errorf("%w: %s", ErrUnknownTopicOrPartition, tp)
 	}
 
+	if p.metadata == nil || p.metadata.Leader != b.ID {
+		return 0, fmt.Errorf("%w: %s on broker %d", ErrNotLeader, tp, b.ID)
+	}
 	record, err := p.Append(key, value)
 	if err != nil {
 		return 0, fmt.Errorf("produce %s: %w", tp, err)

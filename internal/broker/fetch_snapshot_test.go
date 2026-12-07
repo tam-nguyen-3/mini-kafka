@@ -10,7 +10,7 @@ import (
 func TestFetchSnapshot(t *testing.T) {
 	b := &Broker{}
 	tp := TopicPartition{Topic: "events", Partition: 0}
-	if err := b.AssignPartition(tp); err != nil {
+	if err := b.AssignPartition(singleReplica(tp, b.ID)); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 3; i++ {

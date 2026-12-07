@@ -119,10 +119,10 @@ func NewBrokerServerWithLogger(b *broker.Broker, logger *slog.Logger) http.Handl
 	return routes(map[string]endpoint{
 		"/partitions": {"POST", func(w http.ResponseWriter, r *http.Request) {
 			var req protocol.AssignPartitionRequest
-			if !decodeBody(w, r, &req, "topic", "partition") {
+			if !decodeBody(w, r, &req, "topic", "partition", "leader", "replicas") {
 				return
 			}
-			if err := validateTP(req); err != nil {
+			if err := validateTP(req.TopicPartition); err != nil {
 				writeError(w, err)
 				return
 			}

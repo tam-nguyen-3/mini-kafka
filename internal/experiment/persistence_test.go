@@ -2,6 +2,7 @@ package experiment
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http/httptest"
@@ -108,39 +109,60 @@ func TestBrokerStorageProcessRestart(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// Register another broker after placing orders, so this broker also
+			// has a follower log to recover alongside its leader log.
+			followerTP := broker.TopicPartition{Topic: "payments"}
+			if mode != "memory" {
+				peer := httptest.NewServer(transport.NewBrokerServer(&broker.Broker{ID: 0}))
+				defer peer.Close()
+				if err := mc.RegisterBroker(ctx, 0, peer.URL); err != nil {
+					t.Fatal(err)
+				}
+				if err := mc.CreateTopic(ctx, followerTP.Topic, 1, 2); err != nil {
+					t.Fatal(err)
+				}
+			}
 			// This is a process crash: the OS page cache survives SIGKILL, so
 			// recovery here does not establish durability across OS/power failure.
 			if err := first.stop(syscall.SIGKILL); err != nil {
 				t.Fatal(err)
 			}
-			wantRecovered := 1
+			wantRecovered := 2
+			var nextOffset int64 = 1
 			if mode == "memory" {
 				wantRecovered = 0
+				nextOffset = 0
 			}
 			second := storageProcess(t, binary, workDir, addr, ctl.URL, wantRecovered, extra...)
 			if mode == "memory" {
 				if _, err := os.Stat(dataDir); !os.IsNotExist(err) {
 					t.Fatalf("memory mode created storage: %v", err)
 				}
-				if err := bc.AssignPartition(ctx, target, tp); err != nil {
+				if err := bc.AssignPartition(ctx, target, broker.PartitionMetadata{TopicPartition: tp, Leader: target.ID, Replicas: []broker.BrokerID{target.ID}}); err != nil {
 					t.Fatal(err)
 				}
 			} else {
-				// No reassignment: discovery restores storage under existing metadata.
+				if _, err := bc.Produce(ctx, target, followerTP, "", "rejected"); !errors.Is(err, broker.ErrNotLeader) {
+					t.Fatalf("restarted follower write: %v", err)
+				}
+				local, err := bc.Fetch(ctx, target, followerTP, 0, 1)
+				if err != nil || local.LogEndOffset != 0 {
+					t.Fatalf("recovered follower log: %+v %v", local, err)
+				}
 				after, err := bc.Fetch(ctx, target, tp, 0, 10)
 				if err != nil || !reflect.DeepEqual(before, after) {
 					t.Fatalf("crash recovery: before=%+v after=%+v err=%v", before, after, err)
 				}
 			}
-			if offset, err := bc.Produce(ctx, target, tp, "", "after restart"); err != nil || offset != int64(wantRecovered) {
+			if offset, err := bc.Produce(ctx, target, tp, "", "after restart"); err != nil || offset != nextOffset {
 				t.Fatalf("continued produce: %d %v", offset, err)
 			}
 			if err := second.stop(syscall.SIGTERM); err != nil {
 				t.Fatal(err)
 			}
 			if mode != "memory" {
-				storageProcess(t, binary, workDir, addr, ctl.URL, 1, extra...)
-				if state, err := bc.State(ctx, target); err != nil || len(state) != 1 || state[0].LogEndOffset != 2 {
+				storageProcess(t, binary, workDir, addr, ctl.URL, wantRecovered, extra...)
+				if state, err := bc.State(ctx, target); err != nil || len(state) != wantRecovered || state[0].LogEndOffset != 2 || state[1].LogEndOffset != 0 {
 					t.Fatalf("orderly restart: %+v %v", state, err)
 				}
 			}

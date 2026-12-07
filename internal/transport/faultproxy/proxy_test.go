@@ -30,7 +30,7 @@ func fixture(t *testing.T) (*Proxy, *broker.Broker, *transport.HTTPBrokerClient,
 	t.Helper()
 	b := &broker.Broker{ID: 1}
 	tp := broker.TopicPartition{Topic: "x"}
-	if err := b.AssignPartition(tp); err != nil {
+	if err := b.AssignPartition(broker.PartitionMetadata{TopicPartition: tp, Leader: b.ID, Replicas: []broker.BrokerID{b.ID}}); err != nil {
 		t.Fatal(err)
 	}
 	upstream := server(t, transport.NewBrokerServer(b))

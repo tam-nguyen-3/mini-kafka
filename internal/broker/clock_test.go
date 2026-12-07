@@ -19,7 +19,7 @@ func TestBrokerClockDoesNotOrderRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 	tp := TopicPartition{Topic: "x"}
-	if err := b.AssignPartition(tp); err != nil {
+	if err := b.AssignPartition(singleReplica(tp, b.ID)); err != nil {
 		t.Fatal(err)
 	}
 	for i := range values {
@@ -27,7 +27,7 @@ func TestBrokerClockDoesNotOrderRecords(t *testing.T) {
 		if err != nil || offset != int64(i) {
 			t.Fatalf("%d %v", offset, err)
 		}
-		if err := b.AssignPartition(tp); err != nil {
+		if err := b.AssignPartition(singleReplica(tp, b.ID)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -41,7 +41,7 @@ func TestBrokerClockDoesNotOrderRecords(t *testing.T) {
 		}
 	}
 	other, _ := NewWithClock(2, func() time.Time { return time.UnixMilli(999) })
-	if err := other.AssignPartition(tp); err != nil {
+	if err := other.AssignPartition(singleReplica(tp, other.ID)); err != nil {
 		t.Fatal(err)
 	}
 	other.Produce(tp, "", "")
@@ -56,7 +56,7 @@ func TestClockConcurrentPartitionsAndDefault(t *testing.T) {
 	var wg sync.WaitGroup
 	for p := 0; p < 4; p++ {
 		tp := TopicPartition{Topic: "x", Partition: p}
-		if err := b.AssignPartition(tp); err != nil {
+		if err := b.AssignPartition(singleReplica(tp, b.ID)); err != nil {
 			t.Fatal(err)
 		}
 		wg.Add(1)
@@ -84,7 +84,7 @@ func TestClockConcurrentPartitionsAndDefault(t *testing.T) {
 	before := time.Now().UnixMilli()
 	var normal Broker
 	tp := TopicPartition{Topic: "x"}
-	if err := normal.AssignPartition(tp); err != nil {
+	if err := normal.AssignPartition(singleReplica(tp, normal.ID)); err != nil {
 		t.Fatal(err)
 	}
 	normal.Produce(tp, "", "")

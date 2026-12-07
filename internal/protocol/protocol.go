@@ -8,7 +8,7 @@ import "github.com/tam-nguyen-3/mini-kafka/internal/broker"
 type RegisterBrokerRequest = broker.BrokerInfo
 
 // AssignPartitionRequest identifies storage to create idempotently.
-type AssignPartitionRequest = broker.TopicPartition
+type AssignPartitionRequest = broker.PartitionMetadata
 
 // DefaultReplicationFactor applies when a topic request omits the factor.
 const DefaultReplicationFactor = 1
@@ -57,6 +57,9 @@ type EmptyResponse struct{}
 type ErrorCode string
 
 const (
+	CodeNotLeader                ErrorCode = "not_leader"
+	CodeAssignmentConflict       ErrorCode = "assignment_conflict"
+	CodeInvalidPlacement         ErrorCode = "invalid_placement"
 	CodeInvalidRequest           ErrorCode = "invalid_request"
 	CodeInvalidBrokerAddress     ErrorCode = "invalid_broker_address"
 	CodeInvalidTopicName         ErrorCode = "invalid_topic_name"

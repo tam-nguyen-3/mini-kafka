@@ -171,7 +171,16 @@ func TestProducerRefreshRetryOriginalPartition(t *testing.T) {
 	md := snapshot(map[string]int{"t": 3})
 	var targets []broker.BrokerID
 	var partitions []int
-	reject := true
+	stores := []*broker.Broker{{ID: 0}, {ID: 1}}
+	for _, m := range md.Partitions {
+		m.Leader = 1
+		m.Replicas = []broker.BrokerID{1, 0}
+		for _, store := range stores {
+			if err := store.AssignPartition(m); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	p := newProducer(t, metadataFunc(func(context.Context) (broker.ClusterMetadata, error) {
 		metadataCalls++
 		next := md
@@ -183,18 +192,21 @@ func TestProducerRefreshRetryOriginalPartition(t *testing.T) {
 	}), produceFunc(func(_ context.Context, b broker.BrokerInfo, tp broker.TopicPartition, k, v string) (int64, error) {
 		targets = append(targets, b.ID)
 		partitions = append(partitions, tp.Partition)
-		if reject {
-			reject = false
-			return 0, fmt.Errorf("old owner: %w", broker.ErrUnknownTopicOrPartition)
-		}
 		if k != "" || v != "payload" {
 			t.Fatal("retry changed payload")
 		}
-		return 7, nil
+		return stores[b.ID].Produce(tp, k, v)
 	}))
 	part, off, err := p.Send(context.Background(), "t", "", "payload")
-	if err != nil || part != 0 || off != 7 || metadataCalls != 2 || !reflect.DeepEqual(targets, []broker.BrokerID{0, 1}) || !reflect.DeepEqual(partitions, []int{0, 0}) {
+	if err != nil || part != 0 || off != 0 || metadataCalls != 2 || !reflect.DeepEqual(targets, []broker.BrokerID{0, 1}) || !reflect.DeepEqual(partitions, []int{0, 0}) {
 		t.Fatalf("send=%d,%d,%v metadata=%d targets=%v partitions=%v", part, off, err, metadataCalls, targets, partitions)
+	}
+	for id, wantEnd := range []int64{0, 1} {
+		store := stores[id]
+		logs, err := store.FetchWithLEO(md.Partitions[0].TopicPartition, 0, 10)
+		if err != nil || logs.LogEndOffset != wantEnd || len(logs.Records) != int(wantEnd) {
+			t.Fatalf("broker %d after retry: %+v %v", store.ID, logs, err)
+		}
 	}
 	part, _, err = p.Send(context.Background(), "t", "", "payload")
 	if err != nil || part != 1 {
@@ -554,7 +566,7 @@ func TestProducerRetryKeepsPartitionGate(t *testing.T) {
 func TestProducerConcurrentOffsets(t *testing.T) {
 	b := &broker.Broker{}
 	tp := broker.TopicPartition{Topic: "t"}
-	if err := b.AssignPartition(tp); err != nil {
+	if err := b.AssignPartition(broker.PartitionMetadata{TopicPartition: tp, Leader: b.ID, Replicas: []broker.BrokerID{b.ID}}); err != nil {
 		t.Fatal(err)
 	}
 	var calls atomic.Int32

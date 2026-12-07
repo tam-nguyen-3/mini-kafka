@@ -79,7 +79,7 @@ func (b *Broker) recoverPartitions() error {
 			if err != nil || id < 0 || strconv.Itoa(id)+".log" != file.Name() || !file.Type().IsRegular() {
 				return fmt.Errorf("invalid partition file %q", filepath.Join(entry.Name(), file.Name()))
 			}
-			if err := b.AssignPartition(TopicPartition{Topic: string(topic), Partition: id}); err != nil {
+			if _, err := b.openPartition(TopicPartition{Topic: string(topic), Partition: id}); err != nil {
 				return err
 			}
 		}

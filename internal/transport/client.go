@@ -139,9 +139,9 @@ func (c *HTTPBrokerClient) call(ctx context.Context, target broker.BrokerInfo, m
 }
 
 // AssignPartition requests idempotent local storage assignment.
-func (c *HTTPBrokerClient) AssignPartition(ctx context.Context, target broker.BrokerInfo, tp broker.TopicPartition) error {
+func (c *HTTPBrokerClient) AssignPartition(ctx context.Context, target broker.BrokerInfo, placement broker.PartitionMetadata) error {
 	var out protocol.EmptyResponse
-	return c.call(ctx, target, "POST", "/partitions", tp, &out)
+	return c.call(ctx, target, "POST", "/partitions", placement, &out)
 }
 
 // Produce sends one append attempt; an error may hide a successful append.

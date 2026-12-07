@@ -137,6 +137,28 @@ func TestCorruptStartupDoesNotRegister(t *testing.T) {
 	}
 }
 
+func TestStartupMetadataFailure(t *testing.T) {
+	var requests atomic.Int32
+	ctl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/brokers":
+			fmt.Fprint(w, "{}")
+		case "/metadata":
+			requests.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			fmt.Fprint(w, `{"code":"unavailable","message":"metadata unavailable"}`)
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+		}
+	}))
+	defer ctl.Close()
+	_, diag := invoke(t, []string{"broker", "--id", "0", "--listen", "127.0.0.1:0", "--advertise", "127.0.0.1:9091", "--controller", ctl.URL, "--data-dir", t.TempDir()}, "", 1)
+	if requests.Load() != 1 || strings.Contains(diag, "broker 0 ready") || !strings.Contains(diag, "restore broker metadata") {
+		t.Fatal(diag)
+	}
+}
+
 type cluster struct {
 	url     string
 	cores   []*broker.Broker
@@ -380,7 +402,7 @@ func TestBrokerRequestLogs(t *testing.T) {
 	var logs bytes.Buffer
 	b := &broker.Broker{ID: 7}
 	tp := broker.TopicPartition{Topic: "x"}
-	if err := b.AssignPartition(tp); err != nil {
+	if err := b.AssignPartition(broker.PartitionMetadata{TopicPartition: tp, Leader: b.ID, Replicas: []broker.BrokerID{b.ID}}); err != nil {
 		t.Fatal(err)
 	}
 	s := httptest.NewServer(transport.NewBrokerServerWithLogger(b, slog.New(slog.NewTextHandler(&logs, nil))))

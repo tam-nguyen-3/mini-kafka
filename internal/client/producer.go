@@ -122,7 +122,8 @@ func (p *Producer) Send(ctx context.Context, topic, key, value string) (int, int
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return fail(ctxErr)
 		}
-		if attempt != 0 || !errors.Is(err, broker.ErrUnknownTopicOrPartition) {
+		ownershipRejected := errors.Is(err, broker.ErrUnknownTopicOrPartition) || errors.Is(err, broker.ErrNotLeader)
+		if attempt != 0 || !ownershipRejected {
 			return fail(err)
 		}
 		if err := p.refresh(ctx, topic, true); err != nil {

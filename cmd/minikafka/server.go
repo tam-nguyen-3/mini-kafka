@@ -25,6 +25,7 @@ func serve(ctx context.Context, command string, o options, diag *output) (result
 	var handler http.Handler
 	var mc *transport.HTTPControllerClient
 	var recovered int
+	var core *broker.Broker
 	logger := slog.New(slog.NewTextHandler(diag.w, nil))
 	if command == "dashboard" {
 		c, err := transport.NewHTTPControllerClient(o.controller, o.timeout)
@@ -52,7 +53,6 @@ func serve(ctx context.Context, command string, o options, diag *output) (result
 		if err != nil {
 			return usageError{err}
 		}
-		var core *broker.Broker
 		if o.inMemory {
 			core, err = broker.NewWithClock(broker.BrokerID(o.id), recordClock(o.clockOffset, o.clockStep))
 		} else {
@@ -87,13 +87,26 @@ func serve(ctx context.Context, command string, o options, diag *output) (result
 		return nil
 	}
 	if mc != nil {
-		if err := mc.RegisterBroker(ctx, broker.BrokerID(o.id), o.advertise); err != nil {
+		startupErr := mc.RegisterBroker(ctx, broker.BrokerID(o.id), o.advertise)
+		if startupErr != nil {
+			startupErr = fmt.Errorf("register broker: %w", startupErr)
+		} else if !o.inMemory {
+			var snapshot broker.ClusterMetadata
+			snapshot, startupErr = mc.Metadata(ctx)
+			if startupErr == nil {
+				startupErr = core.RestoreMetadata(snapshot)
+			}
+			if startupErr != nil {
+				startupErr = fmt.Errorf("restore broker metadata: %w", startupErr)
+			}
+		}
+		if startupErr != nil {
 			closeErr := shutdown()
 			serveErr := <-done
 			if errors.Is(serveErr, http.ErrServerClosed) {
 				serveErr = nil
 			}
-			return errors.Join(fmt.Errorf("register broker: %w", err), closeErr, serveErr)
+			return errors.Join(startupErr, closeErr, serveErr)
 		}
 		if o.inMemory {
 			diag.printf("broker %d ready listen=%q advertise=%q; storage=in-memory recovered=0; restart requires explicit reassignment and loses records\n", o.id, listener.Addr().String(), o.advertise)

@@ -13,9 +13,9 @@ import (
 	"github.com/tam-nguyen-3/mini-kafka/internal/broker"
 )
 
-type clientFunc func(context.Context, broker.BrokerInfo, broker.TopicPartition) error
+type clientFunc func(context.Context, broker.BrokerInfo, broker.PartitionMetadata) error
 
-func (f clientFunc) AssignPartition(ctx context.Context, b broker.BrokerInfo, tp broker.TopicPartition) error {
+func (f clientFunc) AssignPartition(ctx context.Context, b broker.BrokerInfo, tp broker.PartitionMetadata) error {
 	return f(ctx, b, tp)
 }
 
@@ -33,7 +33,7 @@ func newController(t *testing.T, client BrokerClient, ids ...broker.BrokerID) *C
 	return c
 }
 
-func noop(context.Context, broker.BrokerInfo, broker.TopicPartition) error { return nil }
+func noop(context.Context, broker.BrokerInfo, broker.PartitionMetadata) error { return nil }
 
 type assignmentCall struct {
 	target broker.BrokerInfo
@@ -95,8 +95,8 @@ func TestPlacementAndMetadataCopies(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			count, factor := tc.count, len(tc.placements[0])
 			var calls []assignmentCall
-			c := newController(t, clientFunc(func(_ context.Context, b broker.BrokerInfo, tp broker.TopicPartition) error {
-				calls = append(calls, assignmentCall{target: b, tp: tp})
+			c := newController(t, clientFunc(func(_ context.Context, b broker.BrokerInfo, tp broker.PartitionMetadata) error {
+				calls = append(calls, assignmentCall{target: b, tp: tp.TopicPartition})
 				return nil
 			}), 3, 1, 2)
 			topics := []string{"zebra", "orders"}
@@ -160,8 +160,8 @@ func TestPartialFailureRetryPreservesPlanAndRecords(t *testing.T) {
 	brokers := map[broker.BrokerID]*broker.Broker{1: {ID: 1}, 2: {ID: 2}}
 	var calls []assignmentCall
 	fail := true
-	c := newController(t, clientFunc(func(_ context.Context, target broker.BrokerInfo, tp broker.TopicPartition) error {
-		calls = append(calls, assignmentCall{target: target, tp: tp})
+	c := newController(t, clientFunc(func(_ context.Context, target broker.BrokerInfo, tp broker.PartitionMetadata) error {
+		calls = append(calls, assignmentCall{target: target, tp: tp.TopicPartition})
 		if err := brokers[target.ID].AssignPartition(tp); err != nil {
 			return err
 		}
@@ -225,7 +225,7 @@ func TestBlockedAssignmentAllowsMetadataRegistrationAndCancellation(t *testing.T
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var once sync.Once
-	c := newController(t, clientFunc(func(ctx context.Context, _ broker.BrokerInfo, _ broker.TopicPartition) error {
+	c := newController(t, clientFunc(func(ctx context.Context, _ broker.BrokerInfo, _ broker.PartitionMetadata) error {
 		once.Do(func() { close(entered) })
 		<-ctx.Done()
 		return ctx.Err()
@@ -269,8 +269,8 @@ func TestConcurrentCreatesSerialize(t *testing.T) {
 	var once sync.Once
 	defer once.Do(func() { close(release) })
 	var calls []broker.TopicPartition // all callbacks must be serialized
-	c := newController(t, clientFunc(func(_ context.Context, _ broker.BrokerInfo, tp broker.TopicPartition) error {
-		calls = append(calls, tp)
+	c := newController(t, clientFunc(func(_ context.Context, _ broker.BrokerInfo, tp broker.PartitionMetadata) error {
+		calls = append(calls, tp.TopicPartition)
 		if len(calls) == 1 {
 			close(entered)
 			<-release
@@ -320,7 +320,7 @@ func TestCancellationBeforeAndBetweenAssignments(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			calls := 0
-			c := newController(t, clientFunc(func(context.Context, broker.BrokerInfo, broker.TopicPartition) error {
+			c := newController(t, clientFunc(func(context.Context, broker.BrokerInfo, broker.PartitionMetadata) error {
 				calls++
 				cancel()
 				return nil // cancellation can race with a successful acknowledgment
@@ -337,7 +337,7 @@ func TestCancellationBeforeAndBetweenAssignments(t *testing.T) {
 		})
 	}
 	calls := 0
-	c := newController(t, clientFunc(func(context.Context, broker.BrokerInfo, broker.TopicPartition) error {
+	c := newController(t, clientFunc(func(context.Context, broker.BrokerInfo, broker.PartitionMetadata) error {
 		calls++
 		return nil
 	}), 1)
