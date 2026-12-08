@@ -209,6 +209,25 @@ type FetchResult struct {
 	LogEndOffset int64    `json:"logEndOffset"`
 }
 
+// ErrInvalidFetchResponse indicates records or LEO inconsistent with the requested batch.
+var ErrInvalidFetchResponse = errors.New("invalid fetch response")
+
+// Validate checks the complete batch before a caller consumes any of its records.
+func (r FetchResult) Validate(offset int64, max int) error {
+	if offset < 0 || max < 1 || len(r.Records) > max || r.LogEndOffset < offset || int64(len(r.Records)) > r.LogEndOffset-offset {
+		return ErrInvalidFetchResponse
+	}
+	if len(r.Records) == 0 && offset < r.LogEndOffset {
+		return ErrInvalidFetchResponse
+	}
+	for i, v := range r.Records {
+		if v.Offset != offset+int64(i) {
+			return ErrInvalidFetchResponse
+		}
+	}
+	return nil
+}
+
 // FetchWithLEO returns an atomic log snapshot with the same errors as Fetch.
 func (b *Broker) FetchWithLEO(tp TopicPartition, offset int64, maxRecords int) (FetchResult, error) {
 	b.mu.RLock()

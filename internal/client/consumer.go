@@ -16,7 +16,7 @@ var (
 	// ErrInvalidAssignment indicates a negative assignment partition ID.
 	ErrInvalidAssignment = errors.New("invalid assignment")
 	// ErrInvalidFetchResponse indicates records or LEO inconsistent with a fetch.
-	ErrInvalidFetchResponse = errors.New("invalid fetch response")
+	ErrInvalidFetchResponse = broker.ErrInvalidFetchResponse
 )
 
 // FetchClient reads one partition at a specified owner. Implementations must
@@ -248,17 +248,7 @@ func (c *Consumer) fetchOne(ctx context.Context, tp broker.TopicPartition, offse
 }
 
 func validateFetch(result broker.FetchResult, offset int64) error {
-	if len(result.Records) > 1 || result.LogEndOffset < offset {
-		return ErrInvalidFetchResponse
-	}
-	if len(result.Records) == 0 {
-		if result.LogEndOffset != offset {
-			return ErrInvalidFetchResponse
-		}
-	} else if result.Records[0].Offset != offset || offset >= result.LogEndOffset {
-		return ErrInvalidFetchResponse
-	}
-	return nil
+	return result.Validate(offset, 1)
 }
 
 func (c *Consumer) owner(tp broker.TopicPartition) (broker.BrokerInfo, error) {

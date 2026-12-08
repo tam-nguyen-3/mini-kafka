@@ -157,7 +157,7 @@ func dump(ctx context.Context, id broker.BrokerID, mc *transport.HTTPControllerC
 			}
 			result, err := fetcher.Fetch(ctx, target, tp, offset, 100)
 			if err == nil {
-				err = validateBatch(result, offset, 100)
+				err = result.Validate(offset, 100)
 			}
 			if err != nil {
 				diag.printf("dump %s: %v\n", tp, err)
@@ -182,18 +182,4 @@ func sortTPs(tps []broker.TopicPartition) {
 		}
 		return tps[i].Partition < tps[j].Partition
 	})
-}
-func validateBatch(r broker.FetchResult, offset int64, max int) error {
-	if len(r.Records) > max || r.LogEndOffset < offset || int64(len(r.Records)) > r.LogEndOffset-offset {
-		return client.ErrInvalidFetchResponse
-	}
-	if len(r.Records) == 0 && offset < r.LogEndOffset {
-		return client.ErrInvalidFetchResponse
-	}
-	for i, v := range r.Records {
-		if v.Offset != offset+int64(i) {
-			return client.ErrInvalidFetchResponse
-		}
-	}
-	return nil
 }

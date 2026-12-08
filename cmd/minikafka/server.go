@@ -108,6 +108,13 @@ func serve(ctx context.Context, command string, o options, diag *output) (result
 			}
 			return errors.Join(startupErr, closeErr, serveErr)
 		}
+		replicaCtx, cancelReplication := context.WithCancel(ctx)
+		var replication sync.WaitGroup
+		replication.Go(func() { core.RunReplication(replicaCtx, mc, bc, logger) })
+		defer func() {
+			cancelReplication()
+			replication.Wait()
+		}()
 		if o.inMemory {
 			diag.printf("broker %d ready listen=%q advertise=%q; storage=in-memory recovered=0; restart requires explicit reassignment and loses records\n", o.id, listener.Addr().String(), o.advertise)
 		} else {

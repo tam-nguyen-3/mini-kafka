@@ -2,7 +2,7 @@
 
 A from-scratch Go project for learning distributed messaging. Mini-Kafka splits topics into ordered partitions stored by independent broker processes. A controller manages partition ownership; producers and consumers communicate directly with the owning brokers over HTTP/JSON.
 
-**Current status:** distribution, partition ordering, disk persistence, and replica placement are implemented, with CLI inspection and repeatable failure experiments. Brokers persist records by default and recover their local partitions at startup. Record replication, automatic failover, and consumer groups are planned. This project uses its own protocol and is not compatible with Apache Kafka clients.
+**Current status:** distribution, partition ordering, disk persistence, and pull-based partition replication are implemented, with CLI inspection and repeatable failure experiments. Brokers persist records by default and recover their local partitions at startup. Automatic failover and consumer groups are planned. This project uses its own protocol and is not compatible with Apache Kafka clients.
 
 ## Requirements
 
@@ -78,7 +78,7 @@ To assign two brokers to each partition of a new topic, run:
 /tmp/minikafka topic create payments --partitions 3 --replication-factor 2 --controller 127.0.0.1:9090
 ```
 
-The replication factor defaults to 1 and is limited by the number of registered brokers. With brokers 1, 2, and 3, the replica lists are `[1,2]`, `[2,3]`, and `[3,1]`. The first broker is the leader. Each assigned broker opens an independent log. Each broker caches the placement from the controller. Only the broker matching the leader ID accepts writes. A direct write to a follower returns HTTP 409 with code `not_leader` before appending. Direct fetches can inspect any local copy. Records written to the leader are currently stored on that broker only.
+The replication factor defaults to 1 and is limited by the number of registered brokers. With brokers 1, 2, and 3, the replica lists are `[1,2]`, `[2,3]`, and `[3,1]`. The first broker is the leader. Each assigned broker opens an independent log. Each broker caches the placement from the controller. Only the broker matching the leader ID accepts writes. A direct write to a follower returns HTTP 409 with code `not_leader` before appending. Direct fetches can inspect any local copy. The leader acknowledges each local append immediately. Each follower independently fetches from its local log-end offset and copies the leader’s offsets, timestamps, keys, and values. A follower can briefly lag behind a successful produce.
 
 Produce two records with the same key and read them back:
 
@@ -110,6 +110,32 @@ To watch new records as they arrive:
 Produce another record from a separate client terminal. Stop the consumer and each server with Ctrl-C. Restarting a persistent broker with the same ID, data directory, and advertised address restores its local partitions and records. The controller's metadata and consumer positions remain in memory; see the restart procedure below.
 
 Commands accept `--help`; network requests accept a positive `--timeout` (normally `5s`). One-shot consumption reads to each partition's independently captured startup LEO; it is not an atomic cluster-wide snapshot. A partial failure can print healthy records and still exit nonzero.
+
+## Verify replication across three brokers
+
+On the three-broker cluster above, create a fresh single-partition topic and produce 1,000 records. The leader assigns offsets 0 through 999.
+
+```sh
+/tmp/minikafka topic create replica-check --partitions 1 --replication-factor 3
+/tmp/minikafka produce-bulk replica-check --count 1000
+```
+
+Capture each broker’s local records. The filter selects the test partition and keeps the offset, key, value, and timestamp. Run this block again if a follower is still catching up.
+
+```sh
+replica_dir=$(mktemp -d)
+for id in 1 2 3; do
+  /tmp/minikafka dump --broker "$id" --timestamps |
+    awk -F '\t' '$1 == "\"replica-check\"" && $2 == 0' |
+    cut -f4-7 > "$replica_dir/$id"
+done
+test "$(wc -l < "$replica_dir/1")" -eq 1000 &&
+  cmp "$replica_dir/1" "$replica_dir/2" &&
+  cmp "$replica_dir/1" "$replica_dir/3" &&
+  echo "All three replicas contain identical records at all 1,000 offsets."
+```
+
+The automated equivalent also stops and restarts a persistent follower during production. Run it with `go test ./internal/experiment -run '^TestPullReplication$' -count=1`.
 
 ## Disk storage and restart
 
@@ -187,7 +213,7 @@ The automated demo runs six scenarios:
 
 The shell script launches the memory-mode experiments; Go code injects network faults and controls process crashes. Separate persistence tests verify record recovery after `SIGKILL` and orderly shutdown. A process crash leaves the OS page cache alive, so these tests do not simulate power loss. Clock simulation changes record timestamps, not the OS clock or timeout timers.
 
-The current system provides **failure isolation, recovery from temporary network faults, and local disk persistence**. It does not replicate data or automatically move a failed broker's partitions to another broker. Clearing a network fault allows subsequent requests to succeed. A persistent broker recovers its saved records; an in-memory broker cannot. The controller is also a single in-memory process.
+An assigned follower pulls up to 128 records per fetch, immediately requesting the next batch while behind. It polls again after 100 ms when caught up or after a failed fetch. A persistent follower resumes from its recovered log-end offset. Leader assignments are fixed, so a leader outage pauses production and replication for that partition. Clearing a network fault allows subsequent requests to succeed. A persistent broker recovers its saved records; an in-memory broker cannot. The controller is also a single in-memory process.
 
 Ordering exists only within a partition. There is no global record order, and timestamps do not establish one. Consumer positions are local and volatile; no groups or committed offsets exist yet. A lost response may hide a successful append, so retrying a produce manually can create duplicates. Exactly-once delivery is not promised.
 
@@ -214,6 +240,6 @@ Short mode skips subprocess scenarios but still needs local sockets for HTTP tes
 
 - [Technical breakdown](breakdown.md): concepts, implementation details, protocol, and source/test reading guide.
 - [Experiment guide](docs/demo.md): fault controls, expected observations, and recovery limitations.
-- [Project plan](PLAN.md): learning roadmap and later replication/failover and consumer-group work.
+- [Project plan](PLAN.md): learning roadmap and later failover and consumer-group work.
 - [Progress report](output/pdf/mini-kafka-progress-report.pdf) and [editable source](docs/progress-report.md): the October 31 checkpoint; the screen-recording link is pending.
 - [Diagram sources](docs/diagrams): editable Graphviz DOT diagrams; rendering is optional.

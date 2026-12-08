@@ -37,7 +37,7 @@ func (f *snapshotFetcher) Fetch(ctx context.Context, target broker.BrokerInfo, t
 	if err != nil {
 		return r, err
 	}
-	if err = validateBatch(r, offset, max); err != nil {
+	if err = r.Validate(offset, max); err != nil {
 		return broker.FetchResult{}, err
 	}
 	if snapshot {

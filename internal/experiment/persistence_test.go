@@ -20,9 +20,9 @@ import (
 	"github.com/tam-nguyen-3/mini-kafka/internal/transport"
 )
 
-func storageProcess(t *testing.T, binary, workDir, addr, controllerAddr string, recovered int, extra ...string) *child {
+func storageProcess(t *testing.T, binary, workDir, addr, controllerAddr string, id broker.BrokerID, recovered int, extra ...string) *child {
 	t.Helper()
-	args := []string{"broker", "--id", "1", "--listen", addr, "--advertise", addr, "--controller", controllerAddr}
+	args := []string{"broker", "--id", fmt.Sprint(id), "--listen", addr, "--advertise", addr, "--controller", controllerAddr}
 	args = append(args, extra...)
 	c := &child{cmd: exec.Command(binary, args...), done: make(chan struct{})}
 	c.cmd.Dir = workDir
@@ -94,7 +94,7 @@ func TestBrokerStorageProcessRestart(t *testing.T) {
 			} else if mode == "memory" {
 				extra = []string{"--in-memory"}
 			}
-			first := storageProcess(t, binary, workDir, addr, ctl.URL, 0, extra...)
+			first := storageProcess(t, binary, workDir, addr, ctl.URL, 1, 0, extra...)
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			if err := mc.CreateTopic(ctx, "orders", 1, 1); err != nil {
@@ -133,7 +133,7 @@ func TestBrokerStorageProcessRestart(t *testing.T) {
 				wantRecovered = 0
 				nextOffset = 0
 			}
-			second := storageProcess(t, binary, workDir, addr, ctl.URL, wantRecovered, extra...)
+			second := storageProcess(t, binary, workDir, addr, ctl.URL, 1, wantRecovered, extra...)
 			if mode == "memory" {
 				if _, err := os.Stat(dataDir); !os.IsNotExist(err) {
 					t.Fatalf("memory mode created storage: %v", err)
@@ -161,7 +161,7 @@ func TestBrokerStorageProcessRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 			if mode != "memory" {
-				storageProcess(t, binary, workDir, addr, ctl.URL, wantRecovered, extra...)
+				storageProcess(t, binary, workDir, addr, ctl.URL, 1, wantRecovered, extra...)
 				if state, err := bc.State(ctx, target); err != nil || len(state) != wantRecovered || state[0].LogEndOffset != 2 || state[1].LogEndOffset != 0 {
 					t.Fatalf("orderly restart: %+v %v", state, err)
 				}
