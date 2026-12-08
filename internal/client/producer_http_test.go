@@ -63,6 +63,9 @@ func TestProducerHTTPCluster(t *testing.T) {
 		for _, p := range metadata.Partitions {
 			if slices.Contains(p.Replicas, target.ID) {
 				want = append(want, broker.PartitionState{TopicPartition: p.TopicPartition})
+				if target.ID == p.Leader {
+					want[len(want)-1].HighWatermark = new(int64)
+				}
 				if target.ID != p.Leader {
 					_, err := bc.Produce(ctx, target, p.TopicPartition, "", "follower write")
 					var remote *transport.RemoteError
@@ -73,7 +76,7 @@ func TestProducerHTTPCluster(t *testing.T) {
 			}
 		}
 		state, err := bc.State(ctx, target)
-		if err != nil || len(want) != 4 || !slices.Equal(state, want) {
+		if err != nil || len(want) != 4 || !reflect.DeepEqual(state, want) {
 			t.Fatalf("broker %d initial storage = %+v %v, want %+v", i, state, err, want)
 		}
 	}
@@ -128,7 +131,7 @@ func TestProducerHTTPCluster(t *testing.T) {
 			if placement.Leader == target.ID {
 				want = expected[local.Partition]
 			}
-			result, err := bc.Fetch(ctx, target, local.TopicPartition, 0, 100)
+			result, err := bc.LocalFetch(ctx, target, local.TopicPartition, 0, 100)
 			if err != nil {
 				t.Fatal(err)
 			}

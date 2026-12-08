@@ -116,6 +116,38 @@ func NewBrokerServerWithLogger(b *broker.Broker, logger *slog.Logger) http.Handl
 				"topic", tp.Topic, "partition", tp.Partition, "offset", offset, "count", count, "error", err)
 		}
 	}
+	fetch := func(w http.ResponseWriter, r *http.Request) {
+		req, err := parseFetch(r)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		var result broker.FetchResult
+		switch r.URL.Path {
+		case "/fetch":
+			result, err = b.ConsumerFetch(req.TopicPartition, req.Offset, req.MaxRecords)
+		case "/local-fetch":
+			result, err = b.FetchWithLEO(req.TopicPartition, req.Offset, req.MaxRecords)
+		case "/replica-fetch":
+			ids := r.URL.Query()["followerId"]
+			if len(ids) != 1 {
+				writeError(w, fmt.Errorf("%w: expected one followerId", ErrInvalidRequest))
+				return
+			}
+			id, parseErr := strconv.Atoi(ids[0])
+			if parseErr != nil {
+				writeError(w, fmt.Errorf("%w: invalid followerId", ErrInvalidRequest))
+				return
+			}
+			result, err = b.ReplicaFetch(req.TopicPartition, broker.BrokerID(id), req.Offset, req.MaxRecords)
+		}
+		logOutcome(strings.TrimPrefix(r.URL.Path, "/"), req.TopicPartition, req.Offset, len(result.Records), err)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, 200, result)
+	}
 	return routes(map[string]endpoint{
 		"/partitions": {"POST", func(w http.ResponseWriter, r *http.Request) {
 			var req protocol.AssignPartitionRequest
@@ -155,20 +187,9 @@ func NewBrokerServerWithLogger(b *broker.Broker, logger *slog.Logger) http.Handl
 			}
 			writeJSON(w, 200, protocol.ProduceResponse{Offset: offset})
 		}},
-		"/fetch": {"GET", func(w http.ResponseWriter, r *http.Request) {
-			req, err := parseFetch(r)
-			if err != nil {
-				writeError(w, err)
-				return
-			}
-			result, err := b.FetchWithLEO(req.TopicPartition, req.Offset, req.MaxRecords)
-			logOutcome("fetch", req.TopicPartition, req.Offset, len(result.Records), err)
-			if err != nil {
-				writeError(w, err)
-				return
-			}
-			writeJSON(w, 200, result)
-		}},
+		"/fetch":         {"GET", fetch},
+		"/local-fetch":   {"GET", fetch},
+		"/replica-fetch": {"GET", fetch},
 		"/state": {"GET", func(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 200, protocol.StateResponse{Partitions: b.State()})
 		}},

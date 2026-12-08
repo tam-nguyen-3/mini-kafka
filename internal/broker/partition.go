@@ -1,9 +1,14 @@
 package broker
 
+import "sync"
+
 type Partition struct {
-	ID       int
-	Log      *Log
-	metadata *PartitionMetadata // protected by the owning broker's mutex
+	progressMu    sync.RWMutex // lock order: broker, progress, log
+	highWatermark int64
+	followerEnds  map[BrokerID]int64
+	ID            int
+	Log           *Log
+	metadata      *PartitionMetadata // protected by the owning broker's mutex
 }
 
 func NewPartition(id int) *Partition {
@@ -36,4 +41,28 @@ func (p *Partition) Close() error { return p.Log.Close() }
 
 func (p *Partition) ReadFrom(offset int64, maxRecords int) ([]Record, error) {
 	return p.Log.ReadFrom(offset, maxRecords)
+}
+
+// Called under the broker write lock, before requests can use the placement.
+func (p *Partition) installPlacement(m *PartitionMetadata, local BrokerID) {
+	p.metadata = m
+	if m.Leader != local {
+		p.highWatermark = 0
+		return
+	}
+	p.followerEnds = make(map[BrokerID]int64, len(m.Replicas)-1)
+	for _, id := range m.Replicas[1:] {
+		p.followerEnds[id] = 0
+	}
+	p.advanceWatermark(p.Log.NextOffset())
+}
+
+// A restored checkpoint is an already committed prefix. Fresh reports from
+// every assigned follower are required before extending it.
+func (p *Partition) advanceWatermark(leaderEnd int64) {
+	end := leaderEnd
+	for _, followerEnd := range p.followerEnds {
+		end = min(end, followerEnd)
+	}
+	p.highWatermark = max(p.highWatermark, end)
 }

@@ -145,7 +145,7 @@ func TestBrokerStorageProcessRestart(t *testing.T) {
 				if _, err := bc.Produce(ctx, target, followerTP, "", "rejected"); !errors.Is(err, broker.ErrNotLeader) {
 					t.Fatalf("restarted follower write: %v", err)
 				}
-				local, err := bc.Fetch(ctx, target, followerTP, 0, 1)
+				local, err := bc.LocalFetch(ctx, target, followerTP, 0, 1)
 				if err != nil || local.LogEndOffset != 0 {
 					t.Fatalf("recovered follower log: %+v %v", local, err)
 				}

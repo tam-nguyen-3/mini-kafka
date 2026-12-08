@@ -37,6 +37,7 @@ type Controller interface {
 type Brokers interface {
 	client.BrokerClient
 	client.FetchClient
+	LocalFetch(context.Context, broker.BrokerInfo, broker.TopicPartition, int64, int) (broker.FetchResult, error)
 	State(context.Context, broker.BrokerInfo) ([]broker.PartitionState, error)
 }
 
@@ -305,7 +306,7 @@ func (s *Server) records(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), s.timeout)
 	defer cancel()
-	result, err := s.brokers.Fetch(ctx, target, tp, offset, 50)
+	result, err := s.brokers.LocalFetch(ctx, target, tp, offset, 50)
 	if err != nil {
 		fail(w, 502, err)
 		return

@@ -63,7 +63,7 @@ func localConsumer(t *testing.T, topics map[string]int, counts map[broker.TopicP
 		}
 	}
 	c := newConsumer(t, metadataFunc(func(context.Context) (broker.ClusterMetadata, error) { return snapshot(topics), nil }), fetchFunc(func(_ context.Context, _ broker.BrokerInfo, tp broker.TopicPartition, o int64, n int) (broker.FetchResult, error) {
-		return b.FetchWithLEO(tp, o, n)
+		return b.ConsumerFetch(tp, o, n)
 	}))
 	return c, b
 }
@@ -245,9 +245,9 @@ func TestConsumerPartialFailureAndRecovery(t *testing.T) {
 			}
 		}
 		if o == 3 {
-			return broker.FetchResult{LogEndOffset: 3}, nil
+			return broker.FetchResult{LogEndOffset: 3, HighWatermark: new(int64(3))}, nil
 		}
-		return broker.FetchResult{Records: []broker.Record{{Offset: o, Timestamp: 100 - o}}, LogEndOffset: 3}, nil
+		return broker.FetchResult{Records: []broker.Record{{Offset: o, Timestamp: 100 - o}}, LogEndOffset: 3, HighWatermark: new(int64(3))}, nil
 	}))
 	assign(t, c, broker.TopicPartition{Topic: "t"}, broker.TopicPartition{Topic: "t", Partition: 1})
 	r := poll(t, c, 10)
@@ -273,12 +273,12 @@ func TestConsumerInvalidFetchResponses(t *testing.T) {
 		name   string
 		result broker.FetchResult
 	}{
-		{"too many", broker.FetchResult{Records: []broker.Record{{Offset: 0}, {Offset: 1}}, LogEndOffset: 2}},
-		{"wrong offset", broker.FetchResult{Records: []broker.Record{{Offset: 1}}, LogEndOffset: 2}},
-		{"negative offset", broker.FetchResult{Records: []broker.Record{{Offset: -1}}, LogEndOffset: 2}},
-		{"record at LEO", broker.FetchResult{Records: []broker.Record{{Offset: 0}}, LogEndOffset: 0}},
-		{"negative LEO", broker.FetchResult{LogEndOffset: -1}},
-		{"empty before LEO", broker.FetchResult{LogEndOffset: 1}},
+		{"too many", broker.FetchResult{Records: []broker.Record{{Offset: 0}, {Offset: 1}}, LogEndOffset: 2, HighWatermark: new(int64(2))}},
+		{"wrong offset", broker.FetchResult{Records: []broker.Record{{Offset: 1}}, LogEndOffset: 2, HighWatermark: new(int64(2))}},
+		{"negative offset", broker.FetchResult{Records: []broker.Record{{Offset: -1}}, LogEndOffset: 2, HighWatermark: new(int64(2))}},
+		{"record at LEO", broker.FetchResult{Records: []broker.Record{{Offset: 0}}, LogEndOffset: 0, HighWatermark: new(int64(0))}},
+		{"negative LEO", broker.FetchResult{LogEndOffset: -1, HighWatermark: new(int64(-1))}},
+		{"empty before LEO", broker.FetchResult{LogEndOffset: 1, HighWatermark: new(int64(1))}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
@@ -303,11 +303,11 @@ func TestConsumerInvalidFetchResponses(t *testing.T) {
 		})
 	}
 	// Validate boundary arithmetic without allocating enormous logs.
-	if err := validateFetch(broker.FetchResult{LogEndOffset: math.MaxInt64}, math.MaxInt64); err != nil {
+	if err := validateFetch(broker.FetchResult{LogEndOffset: math.MaxInt64, HighWatermark: new(int64(math.MaxInt64))}, math.MaxInt64); err != nil {
 		t.Fatal(err)
 	}
-	wantError(t, validateFetch(broker.FetchResult{Records: []broker.Record{{Offset: math.MaxInt64}}, LogEndOffset: math.MaxInt64}, math.MaxInt64), ErrInvalidFetchResponse)
-	if err := validateFetch(broker.FetchResult{Records: []broker.Record{{Offset: math.MaxInt64 - 1}}, LogEndOffset: math.MaxInt64}, math.MaxInt64-1); err != nil {
+	wantError(t, validateFetch(broker.FetchResult{Records: []broker.Record{{Offset: math.MaxInt64}}, LogEndOffset: math.MaxInt64, HighWatermark: new(int64(math.MaxInt64))}, math.MaxInt64), ErrInvalidFetchResponse)
+	if err := validateFetch(broker.FetchResult{Records: []broker.Record{{Offset: math.MaxInt64 - 1}}, LogEndOffset: math.MaxInt64, HighWatermark: new(int64(math.MaxInt64))}, math.MaxInt64-1); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -320,7 +320,7 @@ func TestConsumerMetadataCacheAndMisses(t *testing.T) {
 		if b.Addr != "b0" {
 			t.Fatalf("cache aliased metadata: %+v", b)
 		}
-		return broker.FetchResult{Records: []broker.Record{{Offset: o}}, LogEndOffset: 100}, nil
+		return broker.FetchResult{Records: []broker.Record{{Offset: o}}, LogEndOffset: 100, HighWatermark: new(int64(100))}, nil
 	}))
 	tp := broker.TopicPartition{Topic: "t"}
 	assign(t, c, tp)
@@ -375,7 +375,7 @@ func TestConsumerMissingRouteCancellationAllowsHealthyProgress(t *testing.T) {
 		if tp != healthy {
 			t.Errorf("unexpected fetch: %s", tp)
 		}
-		return broker.FetchResult{Records: []broker.Record{{Offset: offset}}, LogEndOffset: 100}, nil
+		return broker.FetchResult{Records: []broker.Record{{Offset: offset}}, LogEndOffset: 100, HighWatermark: new(int64(100))}, nil
 	}))
 	assign(t, c, healthy)
 	poll(t, c, 1) // Cache the healthy route and consume offset zero.
@@ -417,7 +417,7 @@ func TestConsumerMissingRouteCancellationRetainsPartialResults(t *testing.T) {
 		<-ctx.Done()
 		return broker.ClusterMetadata{}, ctx.Err()
 	}), fetchFunc(func(_ context.Context, _ broker.BrokerInfo, _ broker.TopicPartition, offset int64, _ int) (broker.FetchResult, error) {
-		return broker.FetchResult{Records: []broker.Record{{Offset: offset}}, LogEndOffset: 100}, nil
+		return broker.FetchResult{Records: []broker.Record{{Offset: offset}}, LogEndOffset: 100, HighWatermark: new(int64(100))}, nil
 	}))
 	assign(t, c, healthy)
 	poll(t, c, 1)
@@ -455,7 +455,7 @@ func TestConsumerInvalidMetadataPreservesCache(t *testing.T) {
 				}
 				return md, nil
 			}), fetchFunc(func(_ context.Context, _ broker.BrokerInfo, _ broker.TopicPartition, o int64, _ int) (broker.FetchResult, error) {
-				return broker.FetchResult{Records: []broker.Record{{Offset: o}}, LogEndOffset: 10}, nil
+				return broker.FetchResult{Records: []broker.Record{{Offset: o}}, LogEndOffset: 10, HighWatermark: new(int64(10))}, nil
 			}))
 			tp := broker.TopicPartition{Topic: "t"}
 			assign(t, c, tp)
@@ -498,7 +498,7 @@ func TestConsumerOwnershipRefreshClearsMissingRouteError(t *testing.T) {
 		if fetchCalls == 2 {
 			return broker.FetchResult{}, broker.ErrUnknownTopicOrPartition
 		}
-		return broker.FetchResult{Records: []broker.Record{{Offset: offset}}, LogEndOffset: 2}, nil
+		return broker.FetchResult{Records: []broker.Record{{Offset: offset}}, LogEndOffset: 2, HighWatermark: new(int64(2))}, nil
 	}))
 	tp := broker.TopicPartition{Topic: "t"}
 	assign(t, c, tp)
@@ -566,7 +566,7 @@ func TestConsumerOwnershipRefreshBound(t *testing.T) {
 				if b.ID == old || tc.rejectAgain {
 					return broker.FetchResult{}, fmt.Errorf("old owner: %w", broker.ErrUnknownTopicOrPartition)
 				}
-				return broker.FetchResult{Records: []broker.Record{{Offset: 0}}, LogEndOffset: 1}, nil
+				return broker.FetchResult{Records: []broker.Record{{Offset: 0}}, LogEndOffset: 1, HighWatermark: new(int64(1))}, nil
 			}))
 			assign(t, c, broker.TopicPartition{Topic: "t"}, broker.TopicPartition{Topic: "t", Partition: 1})
 			r := poll(t, c, 10)
@@ -603,7 +603,7 @@ func TestConsumerRetriesLaterRejectionAfterSharedRefresh(t *testing.T) {
 		if attempts[tp.Partition] == 1 {
 			return broker.FetchResult{}, broker.ErrUnknownTopicOrPartition
 		}
-		return broker.FetchResult{Records: []broker.Record{{Offset: o}}, LogEndOffset: 1}, nil
+		return broker.FetchResult{Records: []broker.Record{{Offset: o}}, LogEndOffset: 1, HighWatermark: new(int64(1))}, nil
 	}))
 	assign(t, c, broker.TopicPartition{Topic: "t"}, broker.TopicPartition{Topic: "t", Partition: 1})
 	r := poll(t, c, 10)
@@ -659,7 +659,7 @@ func TestConsumerOperationsSerializeAndCancel(t *testing.T) {
 				return broker.FetchResult{}, ctx.Err()
 			}
 		}
-		return broker.FetchResult{Records: []broker.Record{{Offset: o}}, LogEndOffset: 3}, nil
+		return broker.FetchResult{Records: []broker.Record{{Offset: o}}, LogEndOffset: 3, HighWatermark: new(int64(3))}, nil
 	}))
 	tp := broker.TopicPartition{Topic: "t"}
 	assign(t, c, tp)
@@ -730,7 +730,7 @@ func TestConsumerCancellationRetainsPartialResults(t *testing.T) {
 					<-ctx.Done()
 					return broker.FetchResult{}, ctx.Err()
 				}
-				return broker.FetchResult{Records: []broker.Record{{Offset: o}}, LogEndOffset: 3}, nil
+				return broker.FetchResult{Records: []broker.Record{{Offset: o}}, LogEndOffset: 3, HighWatermark: new(int64(3))}, nil
 			}))
 			tps := []broker.TopicPartition{{Topic: "t"}, {Topic: "t", Partition: 1}, {Topic: "t", Partition: 2}}
 			assign(t, c, tps...)
@@ -831,7 +831,7 @@ func TestConsumerBrokerRestartRequiresExplicitSeek(t *testing.T) {
 		}
 	}
 	c := newConsumer(t, metadataFunc(func(context.Context) (broker.ClusterMetadata, error) { return snapshot(map[string]int{"t": 1}), nil }), fetchFunc(func(_ context.Context, _ broker.BrokerInfo, tp broker.TopicPartition, o int64, n int) (broker.FetchResult, error) {
-		return store.FetchWithLEO(tp, o, n)
+		return store.ConsumerFetch(tp, o, n)
 	}))
 	assign(t, c, tp)
 	if r := poll(t, c, 10); len(r.Records) != 3 {

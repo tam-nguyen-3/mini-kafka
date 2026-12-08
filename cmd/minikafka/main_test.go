@@ -213,15 +213,20 @@ func TestCommandsHTTP(t *testing.T) {
 		t.Fatalf("expected 17 records: %s", consumed)
 	}
 	desc, _ := invoke(t, c.args("describe"), "", 0)
-	if !strings.Contains(desc, "LEO\tREPLICAS\n") || strings.Contains(desc, "missing") {
+	if !strings.Contains(desc, "LEO\tHW\tREPLICAS\n") || strings.Contains(desc, "missing") {
 		t.Fatal(desc)
 	}
-	replicaRow := fmt.Sprintf("%q\t0\t0\t%q\t0\t0,1\n", "assigned", c.servers[0].URL)
+	replicaRow := fmt.Sprintf("%q\t0\t0\t%q\t0\t0\t0,1\n", "assigned", c.servers[0].URL)
 	if !strings.Contains(desc, replicaRow) {
 		t.Fatalf("missing replica placement %q in %s", replicaRow, desc)
 	}
+	invoke(t, c.args("produce", "assigned", "--value", "pending"), "", 0)
+	uncommitted, _ := invoke(t, c.args("consume", "assigned"), "", 0)
+	if strings.Contains(uncommitted, `"pending"`) {
+		t.Fatal(uncommitted)
+	}
 	dumped, _ := invoke(t, c.args("dump", "--broker", "0"), "", 0)
-	if !strings.Contains(dumped, "LEO=") {
+	if !strings.Contains(dumped, `"pending"`) || !strings.Contains(dumped, "LEO=") {
 		t.Fatal(dumped)
 	}
 	invoke(t, c.args("consume", "orders", "--partition", "0", "--from", "9999"), "", 1)
@@ -271,14 +276,14 @@ func TestSnapshotCapAndTruncation(t *testing.T) {
 		if offset != 1 || max != 1 {
 			t.Fatalf("offset=%d max=%d", offset, max)
 		}
-		return broker.FetchResult{Records: []broker.Record{{Offset: 1}}, LogEndOffset: 50}, nil
+		return broker.FetchResult{Records: []broker.Record{{Offset: 1}}, LogEndOffset: 50, HighWatermark: new(int64(50))}, nil
 	})
 	r, e := f.Fetch(context.Background(), broker.BrokerInfo{ID: 9}, tp, 1, 100)
-	if e != nil || r.LogEndOffset != 2 || len(r.Records) != 1 || f.owners[tp] != 9 {
+	if e != nil || r.LogEndOffset != 50 || *r.HighWatermark != 2 || len(r.Records) != 1 || f.owners[tp] != 9 {
 		t.Fatalf("%+v %v", r, e)
 	}
 	f.base = fetchFunc(func(context.Context, broker.BrokerInfo, broker.TopicPartition, int64, int) (broker.FetchResult, error) {
-		return broker.FetchResult{Records: []broker.Record{}, LogEndOffset: 1}, nil
+		return broker.FetchResult{Records: []broker.Record{}, LogEndOffset: 1, HighWatermark: new(int64(1))}, nil
 	})
 	_, e = f.Fetch(context.Background(), broker.BrokerInfo{}, tp, 1, 1)
 	if !errors.Is(e, broker.ErrOffsetOutOfRange) {

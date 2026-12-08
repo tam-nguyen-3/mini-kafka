@@ -12,7 +12,7 @@ import (
 
 type replicaFetchFunc func(context.Context, BrokerInfo, TopicPartition, int64, int) (FetchResult, error)
 
-func (f replicaFetchFunc) Fetch(ctx context.Context, b BrokerInfo, tp TopicPartition, from int64, max int) (FetchResult, error) {
+func (f replicaFetchFunc) ReplicaFetch(ctx context.Context, b BrokerInfo, _ BrokerID, tp TopicPartition, from int64, max int) (FetchResult, error) {
 	return f(ctx, b, tp, from, max)
 }
 

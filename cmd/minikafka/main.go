@@ -267,7 +267,7 @@ func dispatch(ctx context.Context, args []string, in io.Reader, out, diag *outpu
 		out.printf("\n")
 		fs.PrintDefaults()
 		if command == "consume" {
-			out.printf("One-shot reads independent startup LEO snapshots; --follow retains local positions.\nOffset errors require an explicit restart with --from. Timestamps imply no global order.\n")
+			out.printf("One-shot reads independent startup high watermark snapshots; --follow retains local positions.\nOffset errors require an explicit restart with --from. Timestamps imply no global order.\n")
 		}
 	}
 	defaultTimeout := 5 * time.Second

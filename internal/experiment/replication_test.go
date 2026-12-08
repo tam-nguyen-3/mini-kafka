@@ -75,7 +75,7 @@ func TestPullReplication(t *testing.T) {
 		t.Helper()
 		deadline := time.Now().Add(10 * time.Second)
 		for {
-			r, err := bc.Fetch(ctx, b, tp, 0, count)
+			r, err := bc.LocalFetch(ctx, b, tp, 0, count)
 			if err == nil && r.LogEndOffset == int64(count) && len(r.Records) == count {
 				return r.Records
 			}

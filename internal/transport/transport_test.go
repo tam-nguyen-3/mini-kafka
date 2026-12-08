@@ -59,8 +59,11 @@ func TestPersistentHTTPRecoveryAndAssignmentFailure(t *testing.T) {
 	s = httptest.NewServer(NewBrokerServer(b))
 	t.Cleanup(s.Close)
 	target.Addr = s.URL
-	// Startup discovery makes fetch work without another assignment request.
-	got, err := c.Fetch(ctx, target, tp, 0, 10)
+	// A recovered log is inspectable before its leadership is confirmed.
+	if _, err := c.Fetch(ctx, target, tp, 0, 10); !errors.Is(err, broker.ErrNotLeader) {
+		t.Fatalf("consumer read before placement: %v", err)
+	}
+	got, err := c.LocalFetch(ctx, target, tp, 0, 10)
 	if err != nil || got.LogEndOffset != 1 || len(got.Records) != 1 || got.Records[0].Value != "survives" {
 		t.Fatalf("HTTP recovery = %+v %v", got, err)
 	}
@@ -618,7 +621,7 @@ func TestPartialCreateRetryOverHTTP(t *testing.T) {
 	if len(b0.State()) != 4 || len(b1.State()) != 4 {
 		t.Fatalf("missing replica storage after retry: %+v %+v", b0.State(), b1.State())
 	}
-	records, err := bc.Fetch(ctx, broker.BrokerInfo{Addr: s0.URL}, tp, 0, 1)
+	records, err := bc.LocalFetch(ctx, broker.BrokerInfo{Addr: s0.URL}, tp, 0, 1)
 	if err != nil || len(records.Records) != 1 || records.Records[0].Value != "survives replay" {
 		t.Fatalf("replay lost records: %+v %v", records, err)
 	}

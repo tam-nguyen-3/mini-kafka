@@ -58,22 +58,26 @@ func metadata(ctx context.Context, mc *transport.HTTPControllerClient) (broker.C
 }
 
 type stateSnapshot struct {
-	ends map[broker.TopicPartition]int64
-	err  error
+	partitions map[broker.TopicPartition]broker.PartitionState
+	err        error
 }
 
 func readState(ctx context.Context, bc *transport.HTTPBrokerClient, target broker.BrokerInfo) stateSnapshot {
 	states, err := bc.State(ctx, target)
-	s := stateSnapshot{ends: make(map[broker.TopicPartition]int64), err: err}
+	s := stateSnapshot{partitions: make(map[broker.TopicPartition]broker.PartitionState), err: err}
 	if err != nil {
 		return s
 	}
 	for _, p := range states {
-		if _, ok := s.ends[p.TopicPartition]; ok || p.LogEndOffset < 0 || p.Partition < 0 || p.Topic == "" {
+		if p.HighWatermark != nil && (*p.HighWatermark < 0 || *p.HighWatermark > p.LogEndOffset) {
 			s.err = client.ErrInvalidMetadata
 			return s
 		}
-		s.ends[p.TopicPartition] = p.LogEndOffset
+		if _, ok := s.partitions[p.TopicPartition]; ok || p.LogEndOffset < 0 || p.Partition < 0 || p.Topic == "" {
+			s.err = client.ErrInvalidMetadata
+			return s
+		}
+		s.partitions[p.TopicPartition] = p
 	}
 	return s
 }
@@ -92,7 +96,7 @@ func describe(ctx context.Context, mc *transport.HTTPControllerClient, bc *trans
 			failures = append(failures, s.err)
 		}
 	}
-	out.printf("TOPIC\tPARTITION\tBROKER\tADDR\tLEO\tREPLICAS\n")
+	out.printf("TOPIC\tPARTITION\tBROKER\tADDR\tLEO\tHW\tREPLICAS\n")
 	assigned := make(map[broker.BrokerID]bool)
 	for _, p := range m.Partitions {
 		replicaIDs := p.Replicas
@@ -105,16 +109,19 @@ func describe(ctx context.Context, mc *transport.HTTPControllerClient, bc *trans
 			replicas = append(replicas, strconv.Itoa(int(id)))
 		}
 		s := states[p.Leader]
-		leo := "unavailable"
+		leo, hw := "unavailable", "unavailable"
 		if s.err == nil {
-			if end, ok := s.ends[p.TopicPartition]; ok {
-				leo = fmt.Sprint(end)
+			if end, ok := s.partitions[p.TopicPartition]; ok {
+				leo = fmt.Sprint(end.LogEndOffset)
+				if end.HighWatermark != nil {
+					hw = fmt.Sprint(*end.HighWatermark)
+				}
 			} else {
 				leo = "missing"
 				failures = append(failures, fmt.Errorf("broker %d missing %s", p.Leader, p.TopicPartition))
 			}
 		}
-		out.printf("%q\t%d\t%d\t%q\t%s\t%s\n", p.Topic, p.Partition, p.Leader, byID[p.Leader].Addr, leo, strings.Join(replicas, ","))
+		out.printf("%q\t%d\t%d\t%q\t%s\t%s\t%s\n", p.Topic, p.Partition, p.Leader, byID[p.Leader].Addr, leo, hw, strings.Join(replicas, ","))
 	}
 	for _, b := range m.Brokers {
 		if !assigned[b.ID] {
@@ -140,24 +147,27 @@ func dump(ctx context.Context, id broker.BrokerID, mc *transport.HTTPControllerC
 	if s.err != nil {
 		return s.err
 	}
-	tps := make([]broker.TopicPartition, 0, len(s.ends))
-	for tp := range s.ends {
+	tps := make([]broker.TopicPartition, 0, len(s.partitions))
+	for tp := range s.partitions {
 		tps = append(tps, tp)
 	}
 	sortTPs(tps)
 	out.header()
 	var failures []error
 	for _, tp := range tps {
-		end := s.ends[tp]
+		end := s.partitions[tp].LogEndOffset
 		out.printf("partition %q/%d broker=%d LEO=%d\n", tp.Topic, tp.Partition, id, end)
-		fetcher := &snapshotFetcher{base: bc, ends: s.ends, owners: make(map[broker.TopicPartition]broker.BrokerID)}
 		for offset := int64(0); offset < end; {
 			if ctx.Err() != nil {
 				return errors.Join(append(failures, ctx.Err())...)
 			}
-			result, err := fetcher.Fetch(ctx, target, tp, offset, 100)
+			limit := int(min(int64(100), end-offset))
+			result, err := bc.LocalFetch(ctx, target, tp, offset, limit)
 			if err == nil {
-				err = result.Validate(offset, 100)
+				err = result.Validate(offset, limit)
+				if err == nil && result.LogEndOffset < end {
+					err = fmt.Errorf("%s: local log shrank below %d: %w", tp, end, broker.ErrOffsetOutOfRange)
+				}
 			}
 			if err != nil {
 				diag.printf("dump %s: %v\n", tp, err)

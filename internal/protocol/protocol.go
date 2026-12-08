@@ -57,6 +57,7 @@ type EmptyResponse struct{}
 type ErrorCode string
 
 const (
+	CodeReplicaAssignment        ErrorCode = "invalid_replica"
 	CodeNotLeader                ErrorCode = "not_leader"
 	CodeAssignmentConflict       ErrorCode = "assignment_conflict"
 	CodeInvalidPlacement         ErrorCode = "invalid_placement"

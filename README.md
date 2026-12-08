@@ -78,7 +78,7 @@ To assign two brokers to each partition of a new topic, run:
 /tmp/minikafka topic create payments --partitions 3 --replication-factor 2 --controller 127.0.0.1:9090
 ```
 
-The replication factor defaults to 1 and is limited by the number of registered brokers. With brokers 1, 2, and 3, the replica lists are `[1,2]`, `[2,3]`, and `[3,1]`. The first broker is the leader. Each assigned broker opens an independent log. Each broker caches the placement from the controller. Only the broker matching the leader ID accepts writes. A direct write to a follower returns HTTP 409 with code `not_leader` before appending. Direct fetches can inspect any local copy. The leader acknowledges each local append immediately. Each follower independently fetches from its local log-end offset and copies the leader’s offsets, timestamps, keys, and values. A follower can briefly lag behind a successful produce.
+The replication factor defaults to 1 and is limited by the number of registered brokers. With brokers 1, 2, and 3, the replica lists are `[1,2]`, `[2,3]`, and `[3,1]`. The first broker is the leader. Each assigned broker opens an independent log. Each broker caches the placement from the controller. Only the broker matching the leader ID accepts writes. A direct write to a follower returns HTTP 409 with code `not_leader` before appending. The storage inspector can read any local copy. The leader acknowledges each local append immediately. Each follower independently fetches from its local log-end offset and copies the leader’s offsets, timestamps, keys, and values. A follower can briefly lag behind a successful produce.
 
 Produce two records with the same key and read them back:
 
@@ -99,7 +99,7 @@ Send more data and inspect broker-local storage:
 /tmp/minikafka consume orders --partition 0 --from 0 --controller 127.0.0.1:9090
 ```
 
-`describe` lists the leader, its LEO, and the assigned replicas. `dump` shows records stored on one broker. Record tables contain `TOPIC`, `PARTITION`, `BROKER`, `OFFSET`, `KEY`, and `VALUE`. Offsets start at zero independently in each partition. Add `--timestamps` to `consume` or `dump` to inspect stored wall-clock timestamps.
+`describe` lists the leader, its LEO, its high watermark (HW), and the assigned replicas. `dump` shows records stored on one broker. Record tables contain `TOPIC`, `PARTITION`, `BROKER`, `OFFSET`, `KEY`, and `VALUE`. Offsets start at zero independently in each partition. Add `--timestamps` to `consume` or `dump` to inspect stored wall-clock timestamps.
 
 To watch new records as they arrive:
 
@@ -109,7 +109,15 @@ To watch new records as they arrive:
 
 Produce another record from a separate client terminal. Stop the consumer and each server with Ctrl-C. Restarting a persistent broker with the same ID, data directory, and advertised address restores its local partitions and records. The controller's metadata and consumer positions remain in memory; see the restart procedure below.
 
-Commands accept `--help`; network requests accept a positive `--timeout` (normally `5s`). One-shot consumption reads to each partition's independently captured startup LEO; it is not an atomic cluster-wide snapshot. A partial failure can print healthy records and still exit nonzero.
+Commands accept `--help`; network requests accept a positive `--timeout` (normally `5s`). One-shot consumption reads to each partition's independently captured startup HW; it is not an atomic cluster-wide snapshot. A partial failure can print healthy records and still exit nonzero.
+
+## Consumer visibility and the high watermark
+
+The leader tracks each assigned follower’s reported log-end offset. A follower requesting offset 256 confirms it has appended offsets 0 through 255. The leader advances the partition’s high watermark to the minimum of its own LEO and all follower reports. A follower with no report contributes zero. A single-replica partition commits each successful append immediately.
+
+Consumer `GET /fetch` returns records below HW and reports both `highWatermark` and `logEndOffset`. With LEO 1000 and HW 256, a poll at offset 256 returns an empty batch and keeps its position. Replication uses `GET /replica-fetch` with the assigned `followerId` and reads through the physical LEO. The CLI `dump` and dashboard inspector use `GET /local-fetch` to show local records, including pending ones. Consumer and inspection reads never acknowledge replication progress.
+
+Run `go test ./internal/experiment -run '^TestHighWatermarkWithSlowFollower$' -count=1` to hold one follower at 256, append through offset 999, and verify that the same consumer can read the remaining 744 records only after the follower catches up.
 
 ## Verify replication across three brokers
 
@@ -154,9 +162,11 @@ Files contain one JSON record per newline, including offset, timestamp, key, and
 
 At startup the broker discovers all saved local partitions, replays records into the cache, and resumes offsets before listening or registering. Empty partitions are recovered too. An unterminated final line is truncated and the repair synced. Malformed complete records, missing fields, nonsequential offsets, and invalid storage paths fail startup. Keep unrelated files outside the broker directory.
 
+Persistent brokers write changed leader high watermarks to `hw.checkpoint` in the broker directory every five seconds and on orderly shutdown. After a crash, a replicated partition exposes its checkpointed prefix once the controller confirms leadership. New follower reports can then advance visibility through records committed since the last checkpoint. Existing data directories without a checkpoint start replicated partitions at HW zero. A corrupt checkpoint or a watermark beyond the recovered log end fails startup. The checkpoint file is synced independently of record data files.
+
 If a broker alone restarts while its controller stays running, restart it with the same ID, data directory, and advertised address. After registration, the broker refreshes its cached placements from the controller before reporting ready. Recovered logs accept writes only after confirmation of local leadership. For example, stop broker 1 above and rerun its original command; `dump --broker 1` should show the saved records and new appends continue at the previous LEO.
 
-If the controller also restarts, register the same broker IDs and recreate the topics with their original partition counts and replication factors after all brokers are ready. The controller rebuilds placement from the registered brokers. Stop all brokers holding old assignments before rebuilding the controller with different placement. Upgrade controller and brokers together because each assignment now carries the leader and replica list. Consumer positions must be supplied again using `--from`.
+If the controller also restarts, register the same broker IDs and recreate the topics with their original partition counts and replication factors after all brokers are ready. The controller rebuilds placement from the registered brokers. Stop all brokers holding old assignments before rebuilding the controller with different placement. Upgrade brokers and clients together to use the dedicated replica fetch route and the committed consumer fetch response. Consumer positions must be supplied again using `--from`.
 
 A failed or partial write leaves the cache unchanged and blocks further appends to that log until reopening. A complete record can nevertheless survive on disk, so a `storage_error` response from produce has an uncertain outcome. The CLI reports this and does not retry automatically; an explicit retry may duplicate a record. Delayed OS writeback errors may surface later and cannot reliably be reported through the original produce response. Orderly shutdown drains HTTP requests and closes partition files; closing a file does not guarantee pending writes have reached durable storage.
 

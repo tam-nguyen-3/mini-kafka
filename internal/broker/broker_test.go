@@ -262,9 +262,9 @@ func TestBrokerState(t *testing.T) {
 		}
 	}
 	want := []PartitionState{
-		{TopicPartition: tp, LogEndOffset: 3},
-		{TopicPartition: TopicPartition{Topic: "orders", Partition: 10}, LogEndOffset: 0},
-		{TopicPartition: TopicPartition{Topic: "payments", Partition: 0}, LogEndOffset: 0},
+		{TopicPartition: tp, LogEndOffset: 3, HighWatermark: new(int64(3))},
+		{TopicPartition: TopicPartition{Topic: "orders", Partition: 10}, LogEndOffset: 0, HighWatermark: new(int64(0))},
+		{TopicPartition: TopicPartition{Topic: "payments", Partition: 0}, LogEndOffset: 0, HighWatermark: new(int64(0))},
 	}
 	state := b.State()
 	if !reflect.DeepEqual(state, want) {

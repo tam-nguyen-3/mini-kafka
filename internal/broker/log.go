@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -271,6 +272,10 @@ func (l *Log) ReadFrom(offset int64, maxRecords int) ([]Record, error) {
 // ReadFromWithLEO returns copied records and the log-end offset from the same
 // read lock. It has the same validation and ordering contract as ReadFrom.
 func (l *Log) ReadFromWithLEO(offset int64, maxRecords int) ([]Record, int64, error) {
+	return l.readThrough(offset, maxRecords, math.MaxInt64)
+}
+
+func (l *Log) readThrough(offset int64, maxRecords int, boundary int64) ([]Record, int64, error) {
 	if maxRecords < 1 {
 		return nil, 0, fmt.Errorf("%w: got %d", ErrInvalidMaxRecords, maxRecords)
 	}
@@ -284,7 +289,7 @@ func (l *Log) ReadFromWithLEO(offset int64, maxRecords int) ([]Record, int64, er
 	}
 
 	// Bound the count before adding so even a maximal limit cannot overflow.
-	count := min(int64(maxRecords), leo-offset)
+	count := min(int64(maxRecords), max(int64(0), min(leo, boundary)-offset))
 	end := offset + count
 	out := make([]Record, end-offset)
 	copy(out, l.records[offset:end])

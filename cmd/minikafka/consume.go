@@ -27,7 +27,7 @@ func (f *snapshotFetcher) Fetch(ctx context.Context, target broker.BrokerInfo, t
 			return broker.FetchResult{}, broker.ErrOffsetOutOfRange
 		}
 		if offset == end {
-			return broker.FetchResult{Records: []broker.Record{}, LogEndOffset: end}, nil
+			return broker.FetchResult{Records: []broker.Record{}, HighWatermark: new(end), LogEndOffset: end}, nil
 		}
 		if int64(max) > end-offset {
 			max = int(end - offset)
@@ -37,14 +37,14 @@ func (f *snapshotFetcher) Fetch(ctx context.Context, target broker.BrokerInfo, t
 	if err != nil {
 		return r, err
 	}
-	if err = r.Validate(offset, max); err != nil {
+	if err = r.ValidateCommitted(offset, max); err != nil {
 		return broker.FetchResult{}, err
 	}
 	if snapshot {
-		if r.LogEndOffset < end {
-			return broker.FetchResult{}, fmt.Errorf("%s: log shrank below startup LEO %d (now %d); in-memory data lost: %w", tp, end, r.LogEndOffset, broker.ErrOffsetOutOfRange)
+		if *r.HighWatermark < end {
+			return broker.FetchResult{}, fmt.Errorf("%s: high watermark fell below startup boundary %d (now %d): %w", tp, end, *r.HighWatermark, broker.ErrOffsetOutOfRange)
 		}
-		r.LogEndOffset = end
+		r.HighWatermark = new(end)
 	}
 	f.owners[tp] = target.ID
 	return r, nil
@@ -79,21 +79,22 @@ func consume(ctx context.Context, topic string, o options, mc *transport.HTTPCon
 				s = readState(ctx, bc, byID[p.Leader])
 				states[p.Leader] = s
 			}
-			end, exists := s.ends[p.TopicPartition]
+			local, exists := s.partitions[p.TopicPartition]
 			err := s.err
-			if err == nil && !exists {
+			if err == nil && (!exists || local.HighWatermark == nil) {
 				err = fmt.Errorf("broker %d missing %s", p.Leader, p.TopicPartition)
 			}
-			if err == nil && o.from > end {
-				err = fmt.Errorf("%s: --from %d exceeds LEO %d: %w", p.TopicPartition, o.from, end, broker.ErrOffsetOutOfRange)
+			if err == nil && o.from > local.LogEndOffset {
+				err = fmt.Errorf("%s: --from %d exceeds LEO %d: %w", p.TopicPartition, o.from, local.LogEndOffset, broker.ErrOffsetOutOfRange)
 			}
 			if err != nil {
 				diag.printf("consume %s: %v\n", p.TopicPartition, err)
 				failures = append(failures, err)
 				continue
 			}
+			end := *local.HighWatermark
 			fetcher.ends[p.TopicPartition] = end
-			if o.from == end {
+			if o.from >= end {
 				continue
 			}
 		}

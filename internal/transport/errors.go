@@ -45,6 +45,7 @@ type errorMapping struct {
 }
 
 var errorMappings = []errorMapping{
+	{broker.ErrReplicaAssignment, protocol.CodeReplicaAssignment, http.StatusConflict},
 	{broker.ErrNotLeader, protocol.CodeNotLeader, http.StatusConflict},
 	{broker.ErrAssignmentConflict, protocol.CodeAssignmentConflict, http.StatusConflict},
 	{broker.ErrInvalidPlacement, protocol.CodeInvalidPlacement, http.StatusBadRequest},

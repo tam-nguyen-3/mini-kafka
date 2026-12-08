@@ -186,7 +186,7 @@ func (c *Consumer) Poll(ctx context.Context, max int) (PollResult, error) {
 			out.Records = append(out.Records, ConsumerRecord{TopicPartition: tp, Record: record})
 			c.positions[tp] = record.Offset + 1 // validation proves this is below or at LEO
 		}
-		if c.positions[tp] == result.LogEndOffset {
+		if c.positions[tp] >= *result.HighWatermark {
 			done[i] = true
 			active--
 		}
@@ -248,7 +248,7 @@ func (c *Consumer) fetchOne(ctx context.Context, tp broker.TopicPartition, offse
 }
 
 func validateFetch(result broker.FetchResult, offset int64) error {
-	return result.Validate(offset, 1)
+	return result.ValidateCommitted(offset, 1)
 }
 
 func (c *Consumer) owner(tp broker.TopicPartition) (broker.BrokerInfo, error) {

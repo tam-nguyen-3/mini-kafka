@@ -2,7 +2,6 @@ package broker
 
 import (
 	"encoding/base32"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -37,7 +36,8 @@ func NewPersistentWithClock(id BrokerID, dataDir string, now func() time.Time) (
 	b.dataDir = filepath.Join(root, fmt.Sprintf("broker-%d", id))
 	defer func() {
 		if err != nil {
-			err = errors.Join(err, b.Close())
+			// Failed recovery must never rewrite the checkpoint.
+			err = b.closePartitions(err)
 		}
 	}()
 	if err := b.recoverPartitions(); err != nil {
@@ -63,6 +63,9 @@ func (b *Broker) recoverPartitions() error {
 		return err
 	}
 	for _, entry := range topics {
+		if entry.Type().IsRegular() && (entry.Name() == checkpointName || entry.Name() == checkpointTemp) {
+			continue
+		}
 		encoded, hasPrefix := strings.CutPrefix(entry.Name(), topicDirectoryPrefix)
 		topic, err := topicDirectoryEncoding.DecodeString(encoded)
 		if !hasPrefix || err != nil || !entry.IsDir() || strings.TrimSpace(string(topic)) == "" ||
@@ -84,5 +87,5 @@ func (b *Broker) recoverPartitions() error {
 			}
 		}
 	}
-	return nil
+	return b.recoverCheckpoint()
 }

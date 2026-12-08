@@ -16,7 +16,7 @@ type MetadataReader interface {
 }
 
 type ReplicaFetcher interface {
-	Fetch(context.Context, BrokerInfo, TopicPartition, int64, int) (FetchResult, error)
+	ReplicaFetch(context.Context, BrokerInfo, BrokerID, TopicPartition, int64, int) (FetchResult, error)
 }
 
 // RunReplication discovers published follower assignments until cancellation.
@@ -69,7 +69,7 @@ func (b *Broker) followerLog(tp TopicPartition, leader BrokerID) *Log {
 func (b *Broker) pullReplica(ctx context.Context, tp TopicPartition, log *Log, leader BrokerInfo, fetcher ReplicaFetcher, logger *slog.Logger) {
 	for ctx.Err() == nil {
 		offset := log.NextOffset()
-		batch, err := fetcher.Fetch(ctx, leader, tp, offset, replicaBatchSize)
+		batch, err := fetcher.ReplicaFetch(ctx, leader, b.ID, tp, offset, replicaBatchSize)
 		if err == nil {
 			err = batch.Validate(offset, replicaBatchSize)
 		}

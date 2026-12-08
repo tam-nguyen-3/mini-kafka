@@ -151,11 +151,29 @@ func (c *HTTPBrokerClient) Produce(ctx context.Context, target broker.BrokerInfo
 	return out.Offset, err
 }
 
-// Fetch returns copied records and their atomic log-end-offset snapshot.
+// Fetch reads only the leader's committed prefix.
 func (c *HTTPBrokerClient) Fetch(ctx context.Context, target broker.BrokerInfo, tp broker.TopicPartition, offset int64, maxRecords int) (broker.FetchResult, error) {
-	q := url.Values{"topic": {tp.Topic}, "partition": {strconv.Itoa(tp.Partition)}, "offset": {strconv.FormatInt(offset, 10)}, "max": {strconv.Itoa(maxRecords)}}
-	var out protocol.FetchResponse
-	err := c.call(ctx, target, "GET", "/fetch?"+q.Encode(), nil, &out, "records", "logEndOffset")
+	return c.fetch(ctx, target, "/fetch", fetchQuery(tp, offset, maxRecords), "highWatermark")
+}
+
+func (c *HTTPBrokerClient) LocalFetch(ctx context.Context, target broker.BrokerInfo, tp broker.TopicPartition, offset int64, maxRecords int) (broker.FetchResult, error) {
+	return c.fetch(ctx, target, "/local-fetch", fetchQuery(tp, offset, maxRecords))
+}
+
+func (c *HTTPBrokerClient) ReplicaFetch(ctx context.Context, target broker.BrokerInfo, follower broker.BrokerID, tp broker.TopicPartition, offset int64, maxRecords int) (broker.FetchResult, error) {
+	q := fetchQuery(tp, offset, maxRecords)
+	q.Set("followerId", strconv.Itoa(int(follower)))
+	return c.fetch(ctx, target, "/replica-fetch", q)
+}
+
+func fetchQuery(tp broker.TopicPartition, offset int64, maxRecords int) url.Values {
+	return url.Values{"topic": {tp.Topic}, "partition": {strconv.Itoa(tp.Partition)}, "offset": {strconv.FormatInt(offset, 10)}, "max": {strconv.Itoa(maxRecords)}}
+}
+
+func (c *HTTPBrokerClient) fetch(ctx context.Context, target broker.BrokerInfo, path string, q url.Values, extra ...string) (broker.FetchResult, error) {
+	var out broker.FetchResult
+	fields := append([]string{"records", "logEndOffset"}, extra...)
+	err := c.call(ctx, target, "GET", path+"?"+q.Encode(), nil, &out, fields...)
 	return out, err
 }
 
