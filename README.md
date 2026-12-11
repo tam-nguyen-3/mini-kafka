@@ -78,8 +78,11 @@ To assign two brokers to each partition of a new topic, run:
 /tmp/minikafka topic create payments --partitions 3 --replication-factor 2 --controller 127.0.0.1:9090
 ```
 
-The replication factor defaults to 1 and is limited by the number of registered brokers. With brokers 1, 2, and 3, the replica lists are `[1,2]`, `[2,3]`, and `[3,1]`. The first broker is the leader. Each assigned broker opens an independent log. Each broker caches the placement from the controller. Only the broker matching the leader ID accepts writes. A direct write to a follower returns HTTP 409 with code `not_leader` before appending. The storage inspector can read any local copy. By default the leader acknowledges each local append immediately. Each follower independently fetches from its local log-end offset and copies the leader’s offsets, timestamps, keys, and values. A follower can briefly lag behind a default produce acknowledgment.
+The replication factor defaults to 1. For new placements, it cannot exceed the number of online brokers. With brokers 1, 2, and 3 online and a replication factor of 2, the replica lists are [1,2], [2,3], and [3,1]. The first broker in each list is the leader.
 
+Brokers cache the controller’s placement and keep separate logs for their assigned replicas. Only the leader accepts writes. A write sent to a follower returns HTTP 409 (not_leader) before appending. The storage inspector can read any local replica.
+
+Each follower fetches from its own log-end offset and preserves the leader’s offsets, timestamps, keys, and values. With the default acks=1, the leader acknowledges a write as soon as it appends locally, so followers may still be catching up.
 Produce two records with the same key and read them back:
 
 ```sh
@@ -172,7 +175,13 @@ Persistent brokers write changed leader high watermarks to `hw.checkpoint` in th
 
 If a broker alone restarts while its controller stays running, restart it with the same ID, data directory, and advertised address. After registration, the broker refreshes its cached placements from the controller before reporting ready. Recovered logs accept writes only after confirmation of local leadership. For example, stop broker 1 above and rerun its original command; `dump --broker 1` should show the saved records and new appends continue at the previous LEO.
 
-If the controller also restarts, register the same broker IDs and recreate the topics with their original partition counts and replication factors after all brokers are ready. The controller rebuilds placement from the registered brokers. Stop all brokers holding old assignments before rebuilding the controller with different placement. Upgrade brokers and clients together to use the dedicated replica fetch route and the committed consumer fetch response. Consumer positions must be supplied again using `--from`.
+If the controller also restarts, restart brokers with the same IDs to register fresh heartbeat sessions. Recreate the topics with their original partition counts and replication factors after all brokers are online. Stop all brokers holding old assignments before rebuilding the controller with different placement. Upgrade the controller and brokers together to use heartbeat sessions. Consumer positions must be supplied again using `--from`.
+
+## Broker heartbeats
+
+After registration, each broker sends a heartbeat to the controller every second. The controller considers a broker offline after five seconds without a valid heartbeat. A heartbeat from the current session restores online status. Re-registering the broker creates a new session, so delayed heartbeats from a previous process cannot refresh it.
+
+Read broker status at `GET /brokers/status` on the controller, for example `curl http://127.0.0.1:9090/brokers/status`. Offline brokers remain in cluster metadata. They are excluded when reserving placement for a new topic, while existing partitions and retries of reserved placements retain their original assignments.
 
 A failed or partial write leaves the cache unchanged and blocks further appends to that log until reopening. A complete record can nevertheless survive on disk, so a `storage_error` response from produce has an uncertain outcome. The CLI reports this and does not retry automatically; an explicit retry may duplicate a record. Delayed OS writeback errors may surface later and cannot reliably be reported through the original produce response. Orderly shutdown drains HTTP requests and closes partition files; closing a file does not guarantee pending writes have reached durable storage.
 

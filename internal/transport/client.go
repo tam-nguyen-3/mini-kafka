@@ -198,6 +198,22 @@ func (c *HTTPControllerClient) RegisterBroker(ctx context.Context, id broker.Bro
 	return request(ctx, c.client, c.baseURL, "POST", "/brokers", protocol.RegisterBrokerRequest{ID: id, Addr: addr}, &out)
 }
 
+// RegisterBrokerSession advertises a broker and obtains its heartbeat session.
+func (c *HTTPControllerClient) RegisterBrokerSession(ctx context.Context, id broker.BrokerID, addr string) (string, error) {
+	var out protocol.RegisterBrokerResponse
+	err := request(ctx, c.client, c.baseURL, "POST", "/brokers", protocol.RegisterBrokerRequest{ID: id, Addr: addr}, &out, "session")
+	if err == nil && out.Session == "" {
+		err = errors.New("empty broker session in registration response")
+	}
+	return out.Session, err
+}
+
+func (c *HTTPControllerClient) Heartbeat(ctx context.Context, id broker.BrokerID, session string) error {
+	var out protocol.EmptyResponse
+	req := protocol.BrokerHeartbeatRequest{ID: id, Session: session}
+	return request(ctx, c.client, c.baseURL, "POST", "/brokers/heartbeat", req, &out)
+}
+
 // CreateTopic waits for all assignments; failures may leave a pending plan.
 func (c *HTTPControllerClient) CreateTopic(ctx context.Context, name string, numPartitions, replicationFactor int) error {
 	var out protocol.EmptyResponse

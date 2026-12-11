@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/tam-nguyen-3/mini-kafka/internal/broker"
 )
@@ -29,7 +30,7 @@ var (
 	ErrInvalidReplicationFactor = errors.New("replication factor must be positive")
 	// ErrNoBrokers indicates that placement cannot start without a broker.
 	ErrNoBrokers = errors.New("no brokers registered")
-	// ErrInsufficientBrokers indicates that placement needs more registered brokers.
+	// ErrInsufficientBrokers indicates that placement needs more online brokers.
 	ErrInsufficientBrokers = errors.New("insufficient brokers for replication factor")
 	// ErrTopicAlreadyExists indicates an already published topic.
 	ErrTopicAlreadyExists = errors.New("topic already exists")
@@ -55,13 +56,12 @@ type topicPlan struct {
 
 // Controller owns metadata, never broker-local logs. Construct it with New.
 // Methods are safe for concurrent use; a Controller must not be copied.
-// All state is lost on restart. There is no automatic reassignment when a
-// broker joins, failure detection, or record replication in this iteration.
+// All state is lost on restart. Broker liveness affects new placements only.
 type Controller struct {
 	client     BrokerClient
 	createGate chan struct{}
 	mu         sync.RWMutex
-	brokers    map[broker.BrokerID]broker.BrokerInfo
+	brokers    map[broker.BrokerID]brokerRegistration
 	pending    map[string]topicPlan
 	published  map[string][]broker.PartitionMetadata
 }
@@ -74,29 +74,19 @@ func New(client BrokerClient) (*Controller, error) {
 	return &Controller{
 		client:     client,
 		createGate: make(chan struct{}, 1),
-		brokers:    make(map[broker.BrokerID]broker.BrokerInfo),
+		brokers:    make(map[broker.BrokerID]brokerRegistration),
 		pending:    make(map[string]topicPlan),
 		published:  make(map[string][]broker.PartitionMetadata),
 	}, nil
 }
 
-// RegisterBroker records an address. Repeating the same ID/address is safe;
-// changing an existing ID's address returns ErrBrokerConflict. All integer IDs
-// are accepted. Address syntax is left to transport; blank addresses fail.
+// RegisterBroker records a broker address for in-process callers.
 func (c *Controller) RegisterBroker(id broker.BrokerID, addr string) error {
-	if strings.TrimSpace(addr) == "" {
-		return ErrInvalidBrokerAddress
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if existing, ok := c.brokers[id]; ok && existing.Addr != addr {
-		return fmt.Errorf("%w: %d", ErrBrokerConflict, id)
-	}
-	c.brokers[id] = broker.BrokerInfo{ID: id, Addr: addr}
-	return nil
+	_, err := c.RegisterBrokerSession(id, addr)
+	return err
 }
 
-// CreateTopic assigns partition replicas to registered brokers in round-robin
+// CreateTopic assigns partition replicas to online brokers in round-robin
 // order by broker ID. The first replica in each partition's assignment is its
 // leader. The controller handles one topic creation at a time while continuing
 // to accept broker registrations and serve metadata requests.
@@ -172,10 +162,13 @@ func (c *Controller) reservePlan(name string, count, replicationFactor int) (top
 	if len(c.brokers) == 0 {
 		return topicPlan{}, ErrNoBrokers
 	}
-	if replicationFactor > len(c.brokers) {
-		return topicPlan{}, fmt.Errorf("%w: requested %d, registered %d", ErrInsufficientBrokers, replicationFactor, len(c.brokers))
+	now := time.Now()
+	brokers := slices.DeleteFunc(c.sortedBrokers(), func(b broker.BrokerInfo) bool {
+		return !c.brokers[b.ID].online(now)
+	})
+	if replicationFactor > len(brokers) {
+		return topicPlan{}, fmt.Errorf("%w: requested %d, online %d", ErrInsufficientBrokers, replicationFactor, len(brokers))
 	}
-	brokers := c.sortedBrokers()
 	plan := topicPlan{replicationFactor: replicationFactor, partitions: make([]partitionAssignment, count)}
 	for i := range plan.partitions {
 		replicas := make([]broker.BrokerInfo, replicationFactor)
@@ -192,7 +185,7 @@ func (c *Controller) reservePlan(name string, count, replicationFactor int) (top
 func (c *Controller) sortedBrokers() []broker.BrokerInfo {
 	brokers := make([]broker.BrokerInfo, 0, len(c.brokers))
 	for _, b := range c.brokers {
-		brokers = append(brokers, b)
+		brokers = append(brokers, b.info)
 	}
 	sort.Slice(brokers, func(i, j int) bool { return brokers[i].ID < brokers[j].ID })
 	return brokers
