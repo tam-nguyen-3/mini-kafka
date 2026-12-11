@@ -113,11 +113,13 @@ Commands accept `--help`; network requests accept a positive `--timeout` (normal
 
 ## Consumer visibility and the high watermark
 
-The leader tracks each assigned follower’s reported log-end offset. A follower requesting offset 256 confirms it has appended offsets 0 through 255. The leader advances the partition’s high watermark to the minimum of its own LEO and all follower reports. A follower with no report contributes zero. A single-replica partition commits each successful append immediately.
+The leader tracks each assigned follower’s reported log-end offset. A follower requesting offset 256 confirms it has appended offsets 0 through 255. The leader advances the partition’s high watermark to the minimum LEO among its in-sync replicas (ISR), including itself. On assignment or restart, each follower gets one timeout window to report fresh progress. During that window, a follower with no report contributes zero.
+
+The broker flag `--replica-lag-time-max` sets the timeout and defaults to `30s`. The leader removes a follower from ISR if it goes that long without a valid fetch or without catching up to a log end the leader observed during replication. A removed follower can still fetch and rejoin after catching up through at least the current HW. If only the leader remains in ISR, it commits each successful append immediately, so consumers can read records while the leader holds the only copy. The leader’s `GET /state` response includes the current `isr` list for each partition it leads.
 
 Consumer `GET /fetch` returns records below HW and reports both `highWatermark` and `logEndOffset`. With LEO 1000 and HW 256, a poll at offset 256 returns an empty batch and keeps its position. Replication uses `GET /replica-fetch` with the assigned `followerId` and reads through the physical LEO. The CLI `dump` and dashboard inspector use `GET /local-fetch` to show local records, including pending ones. Consumer and inspection reads never acknowledge replication progress.
 
-Run `go test ./internal/experiment -run '^TestHighWatermarkWithSlowFollower$' -count=1` to hold one follower at 256, append through offset 999, and verify that the same consumer can read the remaining 744 records only after the follower catches up.
+Run `go test ./internal/experiment -run '^TestHighWatermarkWithSlowFollower$' -count=1` to hold one follower at 256 and append through offset 999. The test checks that the consumer receives the remaining 744 records once the slow follower times out, and that the follower rejoins after catching up.
 
 ## Verify replication across three brokers
 

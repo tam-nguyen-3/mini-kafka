@@ -30,7 +30,10 @@ var ErrInvalidClock = errors.New("record clock must not be nil")
 // Broker holds local partition storage. Its zero value is ready for assignment.
 // A Broker must not be copied after first use.
 type Broker struct {
-	ID              BrokerID
+	ID BrokerID
+	// ReplicaLagTimeout must be set before use. Zero selects the default.
+	ReplicaLagTimeout time.Duration
+
 	mu              sync.RWMutex
 	partitions      map[TopicPartition]*Partition
 	now             func() time.Time
@@ -255,12 +258,12 @@ func (b *Broker) FetchWithLEO(tp TopicPartition, offset int64, maxRecords int) (
 	return FetchResult{Records: records, LogEndOffset: leo}, err
 }
 
-// PartitionState describes a hosted partition's next append offset, without
-// exposing its mutable storage.
+// PartitionState describes a hosted partition's log and replication progress.
 type PartitionState struct {
 	TopicPartition
-	LogEndOffset  int64  `json:"logEndOffset"`
-	HighWatermark *int64 `json:"highWatermark,omitempty"` // present on the leader
+	LogEndOffset  int64      `json:"logEndOffset"`
+	HighWatermark *int64     `json:"highWatermark,omitempty"` // present on the leader
+	ISR           []BrokerID `json:"isr,omitempty"`           // present on the leader
 }
 
 // State returns a fresh slice of hosted partitions, sorted by topic and then
@@ -275,6 +278,12 @@ func (b *Broker) State() []PartitionState {
 		local := PartitionState{TopicPartition: tp, LogEndOffset: p.Log.NextOffset()}
 		if p.metadata != nil && p.metadata.Leader == b.ID {
 			local.HighWatermark = new(p.highWatermark)
+			local.ISR = append(local.ISR, b.ID)
+			for _, id := range p.metadata.Replicas[1:] {
+				if p.followers[id].inSync {
+					local.ISR = append(local.ISR, id)
+				}
+			}
 		}
 		p.progressMu.RUnlock()
 		state = append(state, local)

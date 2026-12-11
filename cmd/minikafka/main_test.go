@@ -83,6 +83,7 @@ func TestUsage(t *testing.T) {
 		{[]string{"broker", "--id", "0", "--listen", ":9091", "--advertise", ":9091"}, 2},
 		{[]string{"broker", "--id", "0", "--listen", ":9091", "--advertise", "localhost:9091", "--in-memory", "--data-dir", "./data"}, 2},
 		{[]string{"broker", "--id", "0", "--listen", ":9091", "--advertise", "localhost:9091", "--data-dir="}, 2},
+		{[]string{"broker", "--id", "0", "--listen", ":9091", "--advertise", "localhost:9091", "--replica-lag-time-max", "0s"}, 2},
 		{[]string{"describe", "extra"}, 2}, {[]string{"produce", "x", "--wat"}, 2},
 	}
 	for _, c := range cases {
