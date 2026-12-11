@@ -230,6 +230,7 @@ type options struct {
 	timestamps                                bool
 	dataDir                                   string
 	inMemory                                  bool
+	leaderElection                            bool
 }
 
 func dispatch(ctx context.Context, args []string, in io.Reader, out, diag *output) error {
@@ -289,6 +290,7 @@ func dispatch(ctx context.Context, args []string, in io.Reader, out, diag *outpu
 		fs.StringVar(&o.listen, "listen", "127.0.0.1:8080", "dashboard listener address")
 	case "controller":
 		fs.StringVar(&o.listen, "listen", ":9090", "listener bind address")
+		fs.BoolVar(&o.leaderElection, "leader-election", false, "use leased leader election for new topics")
 	case "broker":
 		fs.StringVar(&o.dataDir, "data-dir", "./data", "persistent broker data directory")
 		fs.BoolVar(&o.inMemory, "in-memory", false, "use temporary memory storage instead of disk")

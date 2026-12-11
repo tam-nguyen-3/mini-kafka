@@ -1,6 +1,12 @@
 package broker
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
+
+// ErrBrokerUnreachable signals a transport failure with an uncertain write outcome.
+var ErrBrokerUnreachable = errors.New("broker connection failed")
 
 // BrokerID identifies a broker independently of its network address.
 type BrokerID int
@@ -13,10 +19,13 @@ type BrokerInfo struct {
 
 // PartitionMetadata identifies the brokers assigned to a partition. Replicas
 // lists the leader first, followed by the other brokers in placement order.
+// A nonzero Epoch identifies a partition managed by leader election.
 type PartitionMetadata struct {
 	TopicPartition
-	Leader   BrokerID   `json:"leader"`
-	Replicas []BrokerID `json:"replicas"`
+	Leader      BrokerID   `json:"leader"`
+	Replicas    []BrokerID `json:"replicas"`
+	Epoch       uint64     `json:"leaderEpoch,omitempty"`
+	Unavailable bool       `json:"unavailable,omitempty"`
 }
 
 func (m PartitionMetadata) validateFor(id BrokerID) error {

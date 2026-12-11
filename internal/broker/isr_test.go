@@ -12,7 +12,7 @@ func TestISRTimeoutAndRejoin(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := &Broker{ID: 1, ReplicaLagTimeout: 2 * time.Second}
 		tp := TopicPartition{Topic: "isr"}
-		if err := b.AssignPartition(PartitionMetadata{tp, 1, []BrokerID{1, 2, 3, 4}}); err != nil {
+		if err := b.AssignPartition(PartitionMetadata{TopicPartition: tp, Leader: 1, Replicas: []BrokerID{1, 2, 3, 4}}); err != nil {
 			t.Fatal(err)
 		}
 		ctx, cancel := context.WithCancel(t.Context())

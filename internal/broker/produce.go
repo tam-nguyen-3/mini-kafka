@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 )
 
 // ErrNotEnoughReplicas is a refusal to append because the ISR is too small.
@@ -14,17 +15,17 @@ var ErrProduceUnconfirmed = errors.New("produce acknowledgment unconfirmed")
 
 // ProduceAll waits for the appended record to be committed with enough ISR members.
 func (b *Broker) ProduceAll(ctx context.Context, tp TopicPartition, key, value string) (int64, error) {
-	p, offset, err := b.appendRecord(ctx, tp, key, value, true)
+	p, offset, epoch, err := b.appendRecord(ctx, tp, key, value, true)
 	if err != nil {
 		return 0, err
 	}
-	if err := b.waitForCommit(ctx, p, offset); err != nil {
+	if err := b.waitForCommit(ctx, p, offset, epoch); err != nil {
 		return 0, fmt.Errorf("%w for %s offset %d: %w", ErrProduceUnconfirmed, tp, offset, err)
 	}
 	return offset, nil
 }
 
-func (b *Broker) waitForCommit(ctx context.Context, p *Partition, offset int64) error {
+func (b *Broker) waitForCommit(ctx context.Context, p *Partition, offset int64, epoch uint64) error {
 	for {
 		b.mu.RLock()
 		if b.closed {
@@ -32,6 +33,12 @@ func (b *Broker) waitForCommit(ctx context.Context, p *Partition, offset int64) 
 			return ErrClosed
 		}
 		p.progressMu.Lock()
+		if p.metadata.Epoch != epoch || p.metadata.Leader != b.ID || !p.canServe(time.Now()) {
+			p.progressMu.Unlock()
+			b.mu.RUnlock()
+			return ErrNotLeader
+		}
+		until := p.leaseUntil
 		committed := p.highWatermark > offset && p.hasMinISR()
 		if !committed && p.progressChanged == nil {
 			p.progressChanged = make(chan struct{})
@@ -43,10 +50,22 @@ func (b *Broker) waitForCommit(ctx context.Context, p *Partition, offset int64) 
 		if committed {
 			return nil
 		}
+		var expiry <-chan time.Time
+		var timer *time.Timer
+		if epoch != 0 {
+			timer = time.NewTimer(time.Until(until))
+			expiry = timer.C
+		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
 		case <-changed:
+		case <-expiry:
+		}
+		if timer != nil {
+			timer.Stop()
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 	}
 }

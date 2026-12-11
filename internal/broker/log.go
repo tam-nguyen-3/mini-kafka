@@ -3,6 +3,8 @@ package broker
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,12 +51,14 @@ func NewRecord(key, value string) Record {
 // Log is an append-only partition log with offsets starting at zero.
 // Disk-persistent, read cache rebuilt from .log file by OpenLog.
 type Log struct {
-	mu      sync.RWMutex
-	records []Record
-	now     func() time.Time
-	file    *os.File
-	failed  error
-	closed  bool
+	mu       sync.RWMutex
+	records  []Record
+	digests  [][sha256.Size]byte
+	fileEnds []int64
+	now      func() time.Time
+	file     *os.File
+	failed   error
+	closed   bool
 }
 
 // NewLog returns an empty log.
@@ -108,8 +112,13 @@ func openLog(path string) (_ *Log, err error) {
 		if record.Offset != int64(len(l.records)) {
 			return nil, fmt.Errorf("record at byte %d: offset %d, want %d", end, record.Offset, len(l.records))
 		}
-		l.records = append(l.records, record)
+		encoded, err := json.Marshal(record)
+		if err != nil {
+			return nil, err
+		}
+		l.remember(record, encoded)
 		end += int64(len(line))
+		l.fileEnds = append(l.fileEnds, end)
 	}
 
 	if err := f.Sync(); err != nil {
@@ -220,22 +229,86 @@ func (l *Log) checkWritableLocked() error {
 
 // appendLocked persists a record at the log end before adding it to the cache.
 func (l *Log) appendLocked(record Record) error {
+	data, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
 	if l.file != nil {
-		data, err := json.Marshal(record)
-		if err != nil {
-			return err
-		}
-		data = append(data, '\n')
-		n, err := l.file.Write(data)
-		if n != len(data) {
+		line := append(data, '\n')
+		n, err := l.file.Write(line)
+		if n != len(line) {
 			err = errors.Join(err, io.ErrShortWrite)
 		}
 		if err != nil {
 			l.failed = fmt.Errorf("%w: append outcome may be unknown; reopen log before writing again: %w", ErrStorage, err)
 			return l.failed
 		}
+		end := int64(n)
+		if len(l.fileEnds) != 0 {
+			end += l.fileEnds[len(l.fileEnds)-1]
+		}
+		l.fileEnds = append(l.fileEnds, end)
 	}
+	l.remember(record, data)
+	return nil
+}
+
+func (l *Log) remember(record Record, encoded []byte) {
+	var previous, digest [sha256.Size]byte
+	if len(l.digests) != 0 {
+		previous = l.digests[len(l.digests)-1]
+	}
+	h := sha256.New()
+	h.Write(previous[:])
+	h.Write(encoded)
+	h.Sum(digest[:0])
+	l.digests = append(l.digests, digest)
 	l.records = append(l.records, record)
+}
+
+func (l *Log) prefix(offset int64) (CommitPoint, bool) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if offset < 0 || offset > int64(len(l.records)) {
+		return CommitPoint{}, false
+	}
+	if offset == 0 {
+		return CommitPoint{}, true
+	}
+	return CommitPoint{Offset: offset, Digest: hex.EncodeToString(l.digests[offset-1][:])}, true
+}
+
+func (l *Log) truncate(offset int64) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err := l.checkWritableLocked(); err != nil {
+		return err
+	}
+	if offset < 0 || offset > int64(len(l.records)) {
+		return ErrOffsetOutOfRange
+	}
+	if offset == int64(len(l.records)) {
+		return nil
+	}
+	if l.file != nil {
+		var end int64
+		if offset != 0 {
+			end = l.fileEnds[offset-1]
+		}
+		if err := l.file.Truncate(end); err != nil {
+			l.failed = fmt.Errorf("%w: truncate log: %w", ErrStorage, err)
+			return l.failed
+		}
+		l.fileEnds = l.fileEnds[:offset]
+	}
+	l.records = l.records[:offset]
+	l.digests = l.digests[:offset]
+	if l.file != nil {
+		if err := l.file.Sync(); err != nil {
+			l.failed = fmt.Errorf("%w: sync log truncation: %w", ErrStorage, err)
+			return l.failed
+		}
+	}
 	return nil
 }
 
