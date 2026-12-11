@@ -84,6 +84,8 @@ func TestUsage(t *testing.T) {
 		{[]string{"broker", "--id", "0", "--listen", ":9091", "--advertise", "localhost:9091", "--in-memory", "--data-dir", "./data"}, 2},
 		{[]string{"broker", "--id", "0", "--listen", ":9091", "--advertise", "localhost:9091", "--data-dir="}, 2},
 		{[]string{"broker", "--id", "0", "--listen", ":9091", "--advertise", "localhost:9091", "--replica-lag-time-max", "0s"}, 2},
+		{[]string{"broker", "--id", "0", "--listen", ":9091", "--advertise", "localhost:9091", "--min-in-sync-replicas", "0"}, 2},
+		{[]string{"produce", "x", "--acks", "0"}, 2},
 		{[]string{"describe", "extra"}, 2}, {[]string{"produce", "x", "--wat"}, 2},
 	}
 	for _, c := range cases {
@@ -99,20 +101,34 @@ func TestUsage(t *testing.T) {
 	}
 }
 
-func TestStorageProduceErrorIsUncertainAndNotRetried(t *testing.T) {
-	c := newCluster(t)
-	var calls atomic.Int32
-	c.servers[0].Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusInternalServerError)
-		if err := json.NewEncoder(w).Encode(protocol.ErrorResponse{Code: protocol.CodeStorageError, Message: "write failed"}); err != nil {
-			t.Error(err)
-		}
-	})
-	_, diag := invoke(t, c.args("produce", "orders", "--value", "maybe stored"), "", 1)
-	if calls.Load() != 1 || !strings.Contains(diag, "outcome may be unknown") || !strings.Contains(diag, "explicit retry may duplicate") {
-		t.Fatalf("calls=%d diagnostic=%s", calls.Load(), diag)
+func TestProduceFailureIsNotRetried(t *testing.T) {
+	for _, tc := range []struct {
+		code      protocol.ErrorCode
+		status    int
+		acks      string
+		uncertain bool
+	}{
+		{protocol.CodeStorageError, http.StatusInternalServerError, protocol.AcksLeader, true},
+		{protocol.CodeNotEnoughReplicas, http.StatusServiceUnavailable, protocol.AcksAll, false},
+		{protocol.CodeProduceUnconfirmed, http.StatusGatewayTimeout, protocol.AcksAll, true},
+	} {
+		t.Run(string(tc.code), func(t *testing.T) {
+			c := newCluster(t)
+			var calls atomic.Int32
+			c.servers[0].Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				if err := json.NewEncoder(w).Encode(protocol.ErrorResponse{Code: tc.code, Message: "produce failed"}); err != nil {
+					t.Error(err)
+				}
+			})
+			_, diag := invoke(t, c.args("produce", "orders", "--value", "message", "--acks", tc.acks), "", 1)
+			if calls.Load() != 1 || !strings.Contains(diag, string(tc.code)) ||
+				strings.Contains(diag, "outcome may be unknown") != tc.uncertain {
+				t.Fatalf("calls=%d diagnostic=%s", calls.Load(), diag)
+			}
+		})
 	}
 }
 
@@ -258,7 +274,7 @@ func TestCommandsHTTP(t *testing.T) {
 	if !strings.Contains(out, `"u\t1"`) || !strings.Contains(out, `"hello\nworld"`) {
 		t.Fatal(out)
 	}
-	invoke(t, c.args("produce", "--key", "", "--value=", "orders"), "ignored", 0)
+	invoke(t, c.args("produce", "--key", "", "--value=", "--acks=all", "orders"), "ignored", 0)
 	invoke(t, c.args("produce", "orders"), "first\n\nlast", 0)
 	bulk, _ := invoke(t, c.args("produce-bulk", "orders", "--count", "12", "--keys", "3"), "", 0)
 	if strings.Count(bulk, "\n") != 13 || !strings.Contains(bulk, `"key-2"`) {

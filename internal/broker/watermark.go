@@ -65,8 +65,9 @@ func (b *Broker) ReplicaFetch(tp TopicPartition, follower BrokerID, offset int64
 	}
 	now := time.Now()
 	progress.recordFetch(offset, leo, now)
-	if offset >= p.highWatermark && now.Sub(progress.lastCaughtUp) < b.replicaLagTimeout() {
+	if !progress.inSync && offset >= p.highWatermark && now.Sub(progress.lastCaughtUp) < b.replicaLagTimeout() {
 		progress.inSync = true
+		p.notifyProgress()
 	}
 	p.advanceWatermark(leo)
 	return FetchResult{Records: records, LogEndOffset: leo}, nil

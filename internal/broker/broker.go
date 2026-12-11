@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -33,6 +34,8 @@ type Broker struct {
 	ID BrokerID
 	// ReplicaLagTimeout must be set before use. Zero selects the default.
 	ReplicaLagTimeout time.Duration
+	// MinInSyncReplicas must be set before use. Zero selects the default.
+	MinInSyncReplicas int
 
 	mu              sync.RWMutex
 	partitions      map[TopicPartition]*Partition
@@ -76,7 +79,7 @@ func (b *Broker) AssignPartition(m PartitionMetadata) error {
 		return nil
 	}
 	m.Replicas = slices.Clone(m.Replicas)
-	p.installPlacement(&m, b.ID)
+	p.installPlacement(&m, b.ID, b.MinInSyncReplicas)
 	return nil
 }
 
@@ -104,7 +107,7 @@ func (b *Broker) RestoreMetadata(snapshot ClusterMetadata) error {
 		updates[p] = &m
 	}
 	for p, metadata := range updates {
-		p.installPlacement(metadata, b.ID)
+		p.installPlacement(metadata, b.ID, b.MinInSyncReplicas)
 	}
 	return nil
 }
@@ -160,6 +163,7 @@ func (b *Broker) Close() error {
 func (b *Broker) closePartitions(prior error) error {
 	failures := []error{prior}
 	for tp, p := range b.partitions {
+		p.notifyProgress()
 		if err := p.Close(); err != nil {
 			failures = append(failures, fmt.Errorf("close %s: %w", tp, err))
 		}
@@ -171,23 +175,34 @@ func (b *Broker) closePartitions(prior error) error {
 // It returns an error wrapping ErrUnknownTopicOrPartition if tp is not hosted.
 // Storage and lifecycle failures propagate from the partition's log.
 func (b *Broker) Produce(tp TopicPartition, key, value string) (int64, error) {
+	_, offset, err := b.appendRecord(context.Background(), tp, key, value, false)
+	return offset, err
+}
+
+func (b *Broker) appendRecord(ctx context.Context, tp TopicPartition, key, value string, requireMinISR bool) (*Partition, int64, error) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	if b.closed {
-		return 0, ErrClosed
+		return nil, 0, ErrClosed
 	}
 	p, err := b.leaderPartition(tp)
 	if err != nil {
-		return 0, err
+		return nil, 0, err
 	}
 	p.progressMu.Lock()
 	defer p.progressMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	if requireMinISR && !p.hasMinISR() {
+		return nil, 0, fmt.Errorf("produce %s: %w (minimum %d)", tp, ErrNotEnoughReplicas, p.minInSyncReplicas)
+	}
 	record, err := p.Append(key, value)
 	if err != nil {
-		return 0, fmt.Errorf("produce %s: %w", tp, err)
+		return nil, 0, fmt.Errorf("produce %s: %w", tp, err)
 	}
 	p.advanceWatermark(record.Offset + 1)
-	return record.Offset, nil
+	return p, record.Offset, nil
 }
 
 // AppendReplica applies a record fetched from source to a local follower log.

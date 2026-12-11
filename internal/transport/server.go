@@ -5,6 +5,7 @@ package transport
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/tam-nguyen-3/mini-kafka/internal/broker"
 	"github.com/tam-nguyen-3/mini-kafka/internal/controller"
@@ -23,6 +25,9 @@ import (
 
 // MaxRequestBodyBytes bounds each incoming JSON document to 1 MiB.
 const MaxRequestBodyBytes = 1 << 20
+
+// Bound the replication wait even when the client supplies no deadline.
+const maxProduceAckWait = 20 * time.Second
 
 type endpoint struct {
 	method string
@@ -173,19 +178,32 @@ func NewBrokerServerWithLogger(b *broker.Broker, logger *slog.Logger) http.Handl
 				writeError(w, err)
 				return
 			}
-			offset, err := b.Produce(req.TopicPartition, req.Key, req.Value)
+			var response protocol.ProduceResponse
+			var err error
+			switch req.Acks {
+			case "", protocol.AcksLeader:
+				response.Offset, err = b.Produce(req.TopicPartition, req.Key, req.Value)
+			case protocol.AcksAll:
+				ctx, cancel := context.WithTimeout(r.Context(), maxProduceAckWait)
+				defer cancel()
+				response.Offset, err = b.ProduceAll(ctx, req.TopicPartition, req.Key, req.Value)
+				response.Acks = protocol.AcksAll
+			default:
+				writeError(w, fmt.Errorf("%w: acks must be 1 or all", ErrInvalidRequest))
+				return
+			}
 			count := 0
 			if err == nil {
 				count = 1
 			} else {
-				offset = -1
+				response.Offset = -1
 			}
-			logOutcome("produce", req.TopicPartition, offset, count, err)
+			logOutcome("produce", req.TopicPartition, response.Offset, count, err)
 			if err != nil {
 				writeError(w, err)
 				return
 			}
-			writeJSON(w, 200, protocol.ProduceResponse{Offset: offset})
+			writeJSON(w, 200, response)
 		}},
 		"/fetch":         {"GET", fetch},
 		"/local-fetch":   {"GET", fetch},

@@ -144,6 +144,20 @@ func TestBrokerHeartbeatHTTP(t *testing.T) {
 	if len(status.Brokers) != 1 || status.Brokers[0].ID != 1 || !status.Brokers[0].Online {
 		t.Fatalf("broker status: %+v", status)
 	}
+  
+func TestProduceWithAcksRequiresConfirmation(t *testing.T) {
+	oldBroker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, protocol.ProduceResponse{Offset: 7})
+	}))
+	defer oldBroker.Close()
+	c := brokerClient(t, 0)
+	target := broker.BrokerInfo{Addr: oldBroker.URL}
+	tp := broker.TopicPartition{Topic: "acks"}
+	if offset, err := c.Produce(t.Context(), target, tp, "", "leader ack"); err != nil || offset != 7 {
+		t.Fatalf("leader ack: offset=%d err=%v", offset, err)
+	}
+	_, err := c.ProduceWithAcks(t.Context(), target, tp, "", "all acks", protocol.AcksAll)
+	requireError(t, err, broker.ErrProduceUnconfirmed)
 }
 
 func TestClusterHTTPRoundTrip(t *testing.T) {

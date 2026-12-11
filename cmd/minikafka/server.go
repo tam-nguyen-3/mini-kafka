@@ -65,6 +65,7 @@ func serve(ctx context.Context, command string, o options, diag *output) (result
 			return err
 		}
 		core.ReplicaLagTimeout = o.replicaLagTimeout
+		core.MinInSyncReplicas = o.minInSyncReplicas
 		defer func() { result = errors.Join(result, core.Close()) }()
 		recovered = len(core.State())
 		handler = transport.NewBrokerServerWithLogger(core, logger)
