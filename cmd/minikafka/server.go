@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,11 +29,20 @@ func serve(ctx context.Context, command string, o options, diag *output) (result
 	var core *broker.Broker
 	logger := slog.New(slog.NewTextHandler(diag.w, nil))
 	if command == "dashboard" {
-		c, err := transport.NewHTTPControllerClient(o.controller, o.timeout)
-		if err != nil {
-			return usageError{err}
+		var ui *dashboard.Server
+		if o.playground {
+			host, _, splitErr := net.SplitHostPort(o.listen)
+			if splitErr != nil || !strings.EqualFold(host, "localhost") && !net.ParseIP(host).IsLoopback() {
+				return invalid("--playground requires a loopback listen address")
+			}
+			ui, err = dashboard.NewPlayground(ctx, o.timeout)
+		} else {
+			c, clientErr := transport.NewHTTPControllerClient(o.controller, o.timeout)
+			if clientErr != nil {
+				return usageError{clientErr}
+			}
+			ui, err = dashboard.New(c, bc, o.timeout)
 		}
-		ui, err := dashboard.New(c, bc, o.timeout)
 		if err != nil {
 			return err
 		}
@@ -121,6 +131,8 @@ func serve(ctx context.Context, command string, o options, diag *output) (result
 		} else {
 			diag.printf("broker %d ready listen=%q advertise=%q; storage=disk data-dir=%q recovered=%d\n", o.id, listener.Addr().String(), o.advertise, o.dataDir, recovered)
 		}
+	} else if o.playground {
+		diag.printf("playground ready http://%s; dedicated local cluster\n", listener.Addr().String())
 	} else if command == "dashboard" {
 		diag.printf("dashboard ready http://%s; browser sessions are temporary; cluster=%s\n", listener.Addr().String(), o.controller)
 	} else {

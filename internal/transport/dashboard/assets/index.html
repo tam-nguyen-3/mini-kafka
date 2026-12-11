@@ -1,10 +1,47 @@
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>mini-kafka · Learning workbench</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>mini-kafka · Learning workbench</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script><script src="/playground.js" defer></script></head>
 <body>
-<header class="masthead"><a href="/" class="brand"><span class="mark" aria-hidden="true">≋</span>mini-kafka <span class="edition">LEARNING WORKBENCH</span></a><span class="local">LOCAL · IN MEMORY</span></header>
+<header class="masthead"><a href="/" class="brand"><span class="mark" aria-hidden="true">≋</span>mini-kafka <span class="edition">LEARNING WORKBENCH</span></a><span class="local" id="cluster-mode">LOCAL DASHBOARD</span></header>
 <main>
-<section class="intro"><div><p class="eyebrow">DISTRIBUTION & ORDERING</p><h1>Follow the record.</h1><p>One topic. Independent partitions. See where each message lands.</p></div><div class="session-box"><span id="session-status" role="status">Starting browser session…</span><button id="new-session" type="button" disabled>New session</button></div></section>
+<section class="intro"><div><h1 id="page-title">Follow the record.</h1><p id="page-intro">Explore how records are distributed across partitions.</p></div><div class="session-box"><span id="session-status" role="status">Starting browser session…</span><button id="new-session" type="button" disabled>New session</button></div></section>
+<section id="playground" class="panel playground" aria-labelledby="playground-title" hidden>
+  <div class="playground-header">
+    <div><h2 id="playground-title">Where records are waiting</h2><p class="caption" id="playground-partition"></p></div>
+    <button id="playground-traffic" class="playground-start" type="button" disabled>Start traffic</button>
+  </div>
+  <dl class="playground-counts">
+    <div><dt>Produced</dt><dd id="stage-produced">—</dd><small id="stage-outcomes"></small></div>
+    <div><dt>Logged</dt><dd id="stage-logged">—</dd><small id="stage-logged-note">Leader log</small></div>
+    <div><dt>Committed</dt><dd id="stage-committed">—</dd><small id="stage-committed-note">Visible to the consumer</small></div>
+    <div><dt>Consumed</dt><dd id="stage-consumed">—</dd><small>Delivered to the run consumer</small></div>
+  </dl>
+  <div class="playground-layout">
+    <div class="playground-timeline">
+      <div class="playground-chart-header">
+        <ul class="backlog-legend" aria-label="Backlogs at the selected moment">
+          <li><span class="legend-line commit-line" aria-hidden="true"></span> Waiting for commit <strong id="backlog-waiting">—</strong></li>
+          <li><span class="legend-line consume-line" aria-hidden="true"></span> Ready to consume <strong id="backlog-ready">—</strong></li>
+        </ul>
+        <button id="playground-live" type="button" disabled>Go live</button>
+      </div>
+      <canvas id="playground-chart" aria-label="Chart of replication and consumer backlogs over time">Use the timeline slider to read the counts at each moment.</canvas>
+      <div class="timeline-controls">
+        <label for="playground-cursor" id="playground-moment">Timeline sample</label>
+        <span>Latest ~10 min</span>
+        <input type="range" id="playground-cursor" min="0" max="0" value="0" disabled>
+      </div>
+      <ol id="playground-events" class="playground-events" aria-label="Timeline events"></ol>
+    </div>
+    <section class="playground-topology" aria-labelledby="playground-cluster">
+      <h3 id="playground-cluster">Cluster controls</h3>
+      <p id="playground-fault" class="caption" role="status">Start traffic to apply a fault.</p>
+      <div id="playground-nodes"></div>
+    </section>
+  </div>
+  <p id="playground-message" class="message" role="status"></p>
+  <p id="playground-operations" class="caption" role="status"></p>
+</section>
 <section aria-label="Cluster observations" class="cluster"><div class="section-head"><h2>Cluster</h2><span id="controller-status">Observing controller…</span></div><p id="cluster-error" class="message" role="status"></p><div id="brokers" class="brokers"><p>Waiting for broker observations…</p></div><p class="caption">Each broker is observed independently. These values are not an atomic cluster snapshot.</p></section>
 <div class="workspace">
 <div class="explorer">
@@ -24,5 +61,5 @@
 <section class="panel consumer"><p class="eyebrow">READ</p><h2>Your consumer</h2><p class="caption">Positions belong to this tab’s session, not a consumer group.</p><form id="consumer-form" novalidate><div class="form-row"><div class="field"><label for="consumer-partition">Partitions</label><select id="consumer-partition"><option value="all">All partitions</option></select></div><div class="field"><label for="consumer-offset">Start at offset</label><input id="consumer-offset" inputmode="numeric" value="0" aria-describedby="consumer-message"></div></div><button type="submit" id="assign" disabled>Assign & start here</button></form><div class="button-row"><button type="button" id="poll" disabled>Poll once</button><button type="button" id="follow" disabled>Follow</button><button type="button" id="pause" disabled>Pause</button></div><p id="consumer-state" class="caption">No partitions assigned.</p><div id="positions"></div><form id="seek-form" novalidate><div class="form-row"><div class="field"><label for="seek-partition">Seek partition</label><select id="seek-partition" disabled></select></div><div class="field"><label for="seek-offset">Next offset</label><input id="seek-offset" inputmode="numeric" value="0" aria-describedby="consumer-message"></div><button id="seek" type="submit" disabled>Seek</button></div></form><p id="consumer-message" class="message" role="status"></p><button type="button" id="retry" hidden disabled>Recover pending operation</button></section>
 </aside></div>
 <section class="panel output"><div class="section-head"><div><p class="eyebrow">CONSUMER OUTPUT</p><h2>Records received</h2></div><span id="output-count">0 records received</span></div><div class="table-scroll"><table><thead><tr><th>Topic</th><th>Partition</th><th>Offset</th><th>Key</th><th>Value</th><th>Timestamp (ms)</th></tr></thead><tbody id="consumer-rows"></tbody></table></div><p id="output-note" class="caption">Waiting for a poll. Records are ordered only within each partition.</p></section>
-<footer>mini-kafka / Goal 1 <span>Restarting a broker loses its records. There is no replication or automatic failover.</span></footer>
+<footer>mini-kafka <span>Leaders have fixed assignments. Restarting a disk-backed broker restores its log.</span></footer>
 </main></body></html>

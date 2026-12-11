@@ -95,7 +95,7 @@ Commands:
   produce TOPIC [--key KEY] [--value VALUE]  (otherwise read stdin lines)
   produce-bulk TOPIC [--count 100] [--keys 10]
   consume TOPIC [--partition N] [--from OFFSET] [--follow]
-  dashboard --listen 127.0.0.1:8080
+  dashboard --listen 127.0.0.1:8080 [--playground]
   describe
   dump --broker ID
 Network commands accept --timeout 5s; clients and brokers accept --controller localhost:9090.
@@ -227,6 +227,7 @@ type options struct {
 	timestamps                                bool
 	dataDir                                   string
 	inMemory                                  bool
+	playground                                bool
 }
 
 func dispatch(ctx context.Context, args []string, in io.Reader, out, diag *output) error {
@@ -281,6 +282,7 @@ func dispatch(ctx context.Context, args []string, in io.Reader, out, diag *outpu
 	switch command {
 	case "dashboard":
 		fs.StringVar(&o.listen, "listen", "127.0.0.1:8080", "dashboard listener address")
+		fs.BoolVar(&o.playground, "playground", false, "start a dedicated local cluster with interactive fault controls")
 	case "controller":
 		fs.StringVar(&o.listen, "listen", ":9090", "listener bind address")
 	case "broker":
@@ -330,6 +332,9 @@ func dispatch(ctx context.Context, args []string, in io.Reader, out, diag *outpu
 		}
 		if command == "broker" && (!visited(fs, "id") || o.advertise == "") {
 			return invalid("broker requires --id, --listen, and --advertise")
+		}
+		if o.playground && visited(fs, "controller") {
+			return invalid("--playground starts its own cluster")
 		}
 		if command == "broker" {
 			if o.inMemory && visited(fs, "data-dir") {

@@ -227,7 +227,17 @@ An assigned follower pulls up to 128 records per fetch, immediately requesting t
 
 Ordering exists only within a partition. There is no global record order, and timestamps do not establish one. Consumer positions are local and volatile; no groups or committed offsets exist yet. A lost response may hide a successful append, so retrying a produce manually can create duplicates. Exactly-once delivery is not promised.
 
-A live learning dashboard is being developed under the `dashboard` command. Its validation is pending in [PLAN.md](PLAN.md); the completed CLI and automated demo are the primary walkthroughs above.
+### Interactive web playground
+
+```sh
+go run ./cmd/minikafka dashboard --playground
+```
+
+Open `http://127.0.0.1:8080` and select **Start traffic**. The player starts a dedicated three-broker cluster with one replicated partition. Choose **Cut link** on a follower to see records accumulate while waiting for commit. Select **Heal link** to watch the backlog drain while sends continue. You can also **Stop broker** and **Restart broker**, one fault at a time. Broker restarts use the playground's temporary disk storage.
+
+Select a timeline event or move the slider to see the four stage counts at that moment. **Produced** counts send attempts, including rejected and unknown outcomes. **Logged** and **Committed** come from the leader. **Consumed** counts deliveries to the playground consumer. During a leader outage the chart leaves a gap and keeps the last observed counts labeled with their observation time.
+
+The player retains about ten minutes of chart history. Stop the dashboard to end the playground and remove its temporary cluster data. For an existing cluster, run `dashboard --controller ADDR` to use the topic, producer, consumer, and record inspector.
 
 ## Build and test
 
