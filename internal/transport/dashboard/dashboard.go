@@ -1,5 +1,5 @@
 // Package dashboard adapts the existing learning clients to a local browser.
-// It owns observation caches and ephemeral browser sessions, never broker storage.
+// It also serves the controls for an optional dedicated local playground.
 package dashboard
 
 import (
@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -93,6 +94,7 @@ type Server struct {
 	stop       chan struct{}
 	closeOnce  sync.Once
 	now        func() time.Time
+	playground *playground
 }
 
 func New(c Controller, b Brokers, timeout time.Duration) (*Server, error) {
@@ -117,7 +119,14 @@ func New(c Controller, b Brokers, timeout time.Duration) (*Server, error) {
 	}()
 	return s, nil
 }
-func (s *Server) Close() { s.closeOnce.Do(func() { close(s.stop) }) }
+func (s *Server) Close() {
+	s.closeOnce.Do(func() {
+		close(s.stop)
+		if s.playground != nil {
+			_ = s.playground.close()
+		}
+	})
+}
 func (s *Server) expire() {
 	for id, v := range s.sessions {
 		if v.refs == 0 && s.now().Sub(v.touched) >= 30*time.Minute {
@@ -151,6 +160,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+	if s.playground != nil {
+		host := (&url.URL{Host: r.Host}).Hostname()
+		if !strings.EqualFold(host, "localhost") && !net.ParseIP(host).IsLoopback() {
+			fail(w, http.StatusForbidden, fmt.Errorf("playground requires a loopback host"))
+			return
+		}
+	}
 	if r.Method != "GET" {
 		scheme := "http"
 		if r.TLS != nil {
@@ -163,7 +179,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !strings.HasPrefix(r.URL.Path, "/api/") {
-		if r.Method != "GET" || (r.URL.Path != "/" && r.URL.Path != "/app.js" && r.URL.Path != "/style.css") {
+		if r.Method != "GET" || (r.URL.Path != "/" && r.URL.Path != "/app.js" && r.URL.Path != "/playground.js" && r.URL.Path != "/style.css") {
 			http.NotFound(w, r)
 			return
 		}
@@ -174,6 +190,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 	r = r.WithContext(ctx)
+	if s.playground != nil {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/playground":
+			s.playground.status(w, r)
+			return
+		case "POST /api/playground":
+			s.playground.command(w, r)
+			return
+		case "POST /api/topics", "POST /api/sessions", "POST /api/produce", "POST /api/consumer":
+			fail(w, http.StatusConflict, fmt.Errorf("use the playground traffic controls for this cluster"))
+			return
+		}
+	}
 	switch r.Method + " " + r.URL.Path {
 	case "GET /api/cluster":
 		s.cluster(w, r)

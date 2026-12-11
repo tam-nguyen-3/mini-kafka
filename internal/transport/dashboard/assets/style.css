@@ -5,3 +5,82 @@
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}button:active:not(:disabled){transform:none}}
 @media(forced-colors:active){:root{scrollbar-color:auto}.broker,.lane,.panel{border:1px solid CanvasText}.status{color:CanvasText}}
 .lane-replicas{grid-column:2/-1;color:var(--muted);font:11px var(--mono);white-space:normal;overflow-wrap:anywhere}
+
+[hidden] { display: none !important; }
+.is-playground .session-box,
+.is-playground .cluster,
+.is-playground .controls,
+.is-playground .workspace details,
+.is-playground .output { display: none; }
+.is-playground .workspace { grid-template-columns: minmax(0, 1fr); }
+.playground {
+  --commit: #a45213;
+  --consume: #176f75;
+  margin-bottom: 24px;
+}
+.playground-header, .playground-chart-header, .timeline-controls, .playground-node-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.playground h2 { font-size: clamp(20px, 3vw, 27px); }
+.playground h3 { font-size: 15px; margin: 0; }
+.playground-header p { margin: 4px 0 0; }
+.playground-start { color: white; background: var(--blue); border-color: var(--blue); }
+.playground-start:hover:not(:disabled) { color: var(--blue); }
+.playground-counts {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  margin: 20px 0;
+  overflow: hidden;
+}
+.playground-counts > div { padding: 12px 14px; background: var(--bg); }
+.playground-counts > div + div { border-left: 1px solid var(--line); }
+.playground-counts dt { color: var(--muted); font-size: 12px; }
+.playground-counts dd { margin: 2px 0; font: 650 clamp(20px, 4vw, 31px) var(--mono); }
+.playground-counts small { display: block; color: var(--muted); font-size: 11px; }
+.playground-layout { display: grid; grid-template-columns: minmax(0, 1fr) 260px; gap: 20px; }
+.playground-timeline > canvas { width: 100%; height: 245px; display: block; touch-action: pan-y; }
+.playground-chart-header > button { min-height: 34px; padding: 5px 9px; }
+.backlog-legend {
+  display: flex;
+  flex-wrap: wrap;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  column-gap: 16px;
+  row-gap: 5px;
+  font-size: 12px;
+}
+.backlog-legend li { display: flex; gap: 6px; align-items: center; }
+.backlog-legend strong { font-family: var(--mono); }
+.legend-line { width: 15px; border-top: 3px solid var(--commit); }
+.consume-line { border-top: 3px dashed var(--consume); }
+.timeline-controls { flex-wrap: wrap; color: var(--muted); font: 11px var(--mono); }
+.timeline-controls input { margin: 0; padding: 6px 0; accent-color: var(--blue); }
+.playground-events { display: flex; flex-wrap: wrap; gap: 6px; padding: 0; margin: 8px 0 0; list-style: none; }
+.playground-events button { min-height: 32px; padding: 4px 8px; font-size: 11px; white-space: normal; text-align: left; }
+.playground-events button[aria-pressed="true"] { border-color: var(--blue); background: var(--blue-soft); }
+.playground-topology { border-left: 1px solid var(--line); padding-left: 18px; }
+.playground-node { margin-top: 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; }
+.playground-node.offline { border-color: var(--red); }
+.playground-node.isolated { border-color: var(--commit); }
+.playground-node-title { font-size: 12px; }
+.playground-node-title span { color: var(--muted); font-size: 11px; }
+.playground-node .button-row { margin-top: 6px; flex-wrap: wrap; }
+.playground-node button { min-height: 34px; padding: 4px 8px; font-size: 11px; }
+.playground > .message:empty, .playground > .caption:empty { display: none; }
+@media (max-width: 820px) {
+  .playground-layout { grid-template-columns: 1fr; }
+  .playground-topology { border-left: 0; border-top: 1px solid var(--line); padding: 14px 0 0; }
+  #playground-nodes { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 8px; }
+}
+@media (max-width: 480px) {
+  .playground-counts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .playground-counts > div:nth-child(3) { border-left: 0; }
+  .playground-counts > div:nth-child(n+3) { border-top: 1px solid var(--line); }
+  .playground-header { align-items: start; }
+}
