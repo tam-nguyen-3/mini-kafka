@@ -219,6 +219,7 @@ func visited(fs *flag.FlagSet, name string) bool {
 type options struct {
 	controller, listen, advertise, key, value string
 	timeout, interval                         time.Duration
+	replicaLagTimeout                         time.Duration
 	id, partitions, count, keys, partition    int
 	replicationFactor                         int
 	from                                      int64
@@ -286,6 +287,7 @@ func dispatch(ctx context.Context, args []string, in io.Reader, out, diag *outpu
 	case "broker":
 		fs.StringVar(&o.dataDir, "data-dir", "./data", "persistent broker data directory")
 		fs.BoolVar(&o.inMemory, "in-memory", false, "use temporary memory storage instead of disk")
+		fs.DurationVar(&o.replicaLagTimeout, "replica-lag-time-max", broker.DefaultReplicaLagTimeout, "maximum time a follower may go without fetching or catching up")
 		fs.DurationVar(&o.clockOffset, "clock-offset", 0, "simulation: shift record timestamps only")
 		fs.DurationVar(&o.clockStep, "clock-step", 0, "simulation: nonzero fixed step per record, possibly negative")
 		fs.IntVar(&o.id, "id", 0, "required broker ID (any integer)")
@@ -332,6 +334,9 @@ func dispatch(ctx context.Context, args []string, in io.Reader, out, diag *outpu
 			return invalid("broker requires --id, --listen, and --advertise")
 		}
 		if command == "broker" {
+			if o.replicaLagTimeout <= 0 {
+				return invalid("--replica-lag-time-max must be positive")
+			}
 			if o.inMemory && visited(fs, "data-dir") {
 				return invalid("--in-memory and --data-dir cannot be used together")
 			}

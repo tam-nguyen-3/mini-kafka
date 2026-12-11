@@ -19,13 +19,14 @@ type ReplicaFetcher interface {
 	ReplicaFetch(context.Context, BrokerInfo, BrokerID, TopicPartition, int64, int) (FetchResult, error)
 }
 
-// RunReplication discovers published follower assignments until cancellation.
+// RunReplication maintains leader ISR and discovers follower assignments.
 // Placements and registered addresses are immutable in the current controller.
 // Known workers therefore keep pulling during a controller outage.
 func (b *Broker) RunReplication(ctx context.Context, controller MetadataReader, fetcher ReplicaFetcher, logger *slog.Logger) {
 	started := make(map[TopicPartition]bool)
 	var workers sync.WaitGroup
 	defer workers.Wait()
+	workers.Go(func() { b.runISRExpiry(ctx) })
 	for ctx.Err() == nil {
 		snapshot, err := controller.Metadata(ctx)
 		if err == nil {

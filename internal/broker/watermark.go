@@ -1,6 +1,9 @@
 package broker
 
-import "fmt"
+import (
+	"fmt"
+	"time"
+)
 
 // ValidateCommitted checks both the physical range and the visible batch.
 func (r FetchResult) ValidateCommitted(offset int64, limit int) error {
@@ -52,14 +55,19 @@ func (b *Broker) ReplicaFetch(tp TopicPartition, follower BrokerID, offset int64
 	}
 	p.progressMu.Lock()
 	defer p.progressMu.Unlock()
-	if _, ok := p.followerEnds[follower]; !ok {
+	progress, ok := p.followers[follower]
+	if !ok {
 		return FetchResult{}, fmt.Errorf("%w: broker %d for %s", ErrReplicaAssignment, follower, tp)
 	}
 	records, leo, err := p.Log.ReadFromWithLEO(offset, limit)
 	if err != nil {
 		return FetchResult{}, err
 	}
-	p.followerEnds[follower] = offset
+	now := time.Now()
+	progress.recordFetch(offset, leo, now)
+	if offset >= p.highWatermark && now.Sub(progress.lastCaughtUp) < b.replicaLagTimeout() {
+		progress.inSync = true
+	}
 	p.advanceWatermark(leo)
 	return FetchResult{Records: records, LogEndOffset: leo}, nil
 }

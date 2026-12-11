@@ -65,6 +65,7 @@ func TestProducerHTTPCluster(t *testing.T) {
 				want = append(want, broker.PartitionState{TopicPartition: p.TopicPartition})
 				if target.ID == p.Leader {
 					want[len(want)-1].HighWatermark = new(int64)
+					want[len(want)-1].ISR = p.Replicas
 				}
 				if target.ID != p.Leader {
 					_, err := bc.Produce(ctx, target, p.TopicPartition, "", "follower write")

@@ -1,11 +1,14 @@
 package broker
 
-import "sync"
+import (
+	"sync"
+	"time"
+)
 
 type Partition struct {
 	progressMu    sync.RWMutex // lock order: broker, progress, log
 	highWatermark int64
-	followerEnds  map[BrokerID]int64
+	followers     map[BrokerID]*followerProgress
 	ID            int
 	Log           *Log
 	metadata      *PartitionMetadata // protected by the owning broker's mutex
@@ -50,19 +53,29 @@ func (p *Partition) installPlacement(m *PartitionMetadata, local BrokerID) {
 		p.highWatermark = 0
 		return
 	}
-	p.followerEnds = make(map[BrokerID]int64, len(m.Replicas)-1)
+	leaderEnd := p.Log.NextOffset()
+	// Give assigned followers one timeout window to send fresh progress.
+	now := time.Now()
+	p.followers = make(map[BrokerID]*followerProgress, len(m.Replicas)-1)
 	for _, id := range m.Replicas[1:] {
-		p.followerEnds[id] = 0
+		p.followers[id] = &followerProgress{
+			leaderEndAtLastFetch: leaderEnd,
+			lastFetch:            now,
+			lastCaughtUp:         now,
+			inSync:               true,
+		}
 	}
-	p.advanceWatermark(p.Log.NextOffset())
+	p.advanceWatermark(leaderEnd)
 }
 
-// A restored checkpoint is an already committed prefix. Fresh reports from
-// every assigned follower are required before extending it.
+// A restored checkpoint is an already committed prefix. Only replicas in ISR
+// participate in advancing it.
 func (p *Partition) advanceWatermark(leaderEnd int64) {
 	end := leaderEnd
-	for _, followerEnd := range p.followerEnds {
-		end = min(end, followerEnd)
+	for _, follower := range p.followers {
+		if follower.inSync {
+			end = min(end, follower.end)
+		}
 	}
 	p.highWatermark = max(p.highWatermark, end)
 }
