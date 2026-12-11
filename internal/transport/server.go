@@ -247,14 +247,30 @@ func NewControllerServer(c *controller.Controller) http.Handler {
 				return
 			}
 			addr, err := NormalizeAddress(req.Addr)
-			if err == nil {
-				err = c.RegisterBroker(req.ID, addr)
-			}
 			if err != nil {
 				writeError(w, err)
 				return
 			}
+			session, err := c.RegisterBrokerSession(req.ID, addr)
+			if err != nil {
+				writeError(w, err)
+				return
+			}
+			writeJSON(w, 200, protocol.RegisterBrokerResponse{Session: session})
+		}},
+		"/brokers/heartbeat": {"POST", func(w http.ResponseWriter, r *http.Request) {
+			var req protocol.BrokerHeartbeatRequest
+			if !decodeBody(w, r, &req, "id", "session") {
+				return
+			}
+			if err := c.Heartbeat(req.ID, req.Session); err != nil {
+				writeError(w, err)
+				return
+			}
 			writeJSON(w, 200, protocol.EmptyResponse{})
+		}},
+		"/brokers/status": {"GET", func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, 200, protocol.BrokerStatusResponse{Brokers: c.BrokerStatuses()})
 		}},
 		"/topics": {"POST", func(w http.ResponseWriter, r *http.Request) {
 			req := protocol.CreateTopicRequest{ReplicationFactor: protocol.DefaultReplicationFactor}

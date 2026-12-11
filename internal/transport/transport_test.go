@@ -114,6 +114,38 @@ func requireError(t *testing.T, err, want error) {
 	}
 }
 
+func TestBrokerHeartbeatHTTP(t *testing.T) {
+	core, err := controller.New(brokerClient(t, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(NewControllerServer(core))
+	defer server.Close()
+	client := controllerClient(t, server.URL)
+	ctx := t.Context()
+	register := func() string {
+		t.Helper()
+		session, err := client.RegisterBrokerSession(ctx, 1, "localhost:9091")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return session
+	}
+	first, current := register(), register()
+	requireError(t, client.Heartbeat(ctx, 1, first), controller.ErrStaleBrokerSession)
+	if err := client.Heartbeat(ctx, 1, current); err != nil {
+		t.Fatal(err)
+	}
+
+	var status protocol.BrokerStatusResponse
+	if err := request(ctx, client.client, client.baseURL, "GET", "/brokers/status", nil, &status, "brokers"); err != nil {
+		t.Fatal(err)
+	}
+	if len(status.Brokers) != 1 || status.Brokers[0].ID != 1 || !status.Brokers[0].Online {
+		t.Fatalf("broker status: %+v", status)
+	}
+}
+
 func TestClusterHTTPRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	bc := brokerClient(t, 0)

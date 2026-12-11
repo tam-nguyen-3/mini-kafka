@@ -60,6 +60,7 @@ var errorMappings = []errorMapping{
 	{controller.ErrInvalidPartitionCount, protocol.CodeInvalidPartitionCount, http.StatusBadRequest},
 	{controller.ErrInvalidReplicationFactor, protocol.CodeInvalidReplicationFactor, http.StatusBadRequest},
 	{controller.ErrBrokerConflict, protocol.CodeBrokerConflict, http.StatusConflict},
+	{controller.ErrStaleBrokerSession, protocol.CodeStaleBrokerSession, http.StatusConflict},
 	{controller.ErrTopicAlreadyExists, protocol.CodeTopicAlreadyExists, http.StatusConflict},
 	{controller.ErrPendingTopicConflict, protocol.CodePendingTopicConflict, http.StatusConflict},
 	{controller.ErrNoBrokers, protocol.CodeNoBrokers, http.StatusServiceUnavailable},

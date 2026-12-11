@@ -2,10 +2,27 @@
 // of Kafka operations; it is not compatible with Kafka's binary protocol.
 package protocol
 
-import "github.com/tam-nguyen-3/mini-kafka/internal/broker"
+import (
+	"github.com/tam-nguyen-3/mini-kafka/internal/broker"
+	"github.com/tam-nguyen-3/mini-kafka/internal/controller"
+)
 
 // RegisterBrokerRequest advertises a broker ID and destination.
 type RegisterBrokerRequest = broker.BrokerInfo
+
+// RegisterBrokerResponse identifies the current heartbeat session.
+type RegisterBrokerResponse struct {
+	Session string `json:"session"`
+}
+
+type BrokerHeartbeatRequest struct {
+	ID      broker.BrokerID `json:"id"`
+	Session string          `json:"session"`
+}
+
+type BrokerStatusResponse struct {
+	Brokers []controller.BrokerStatus `json:"brokers"`
+}
 
 // AssignPartitionRequest identifies storage to create idempotently.
 type AssignPartitionRequest = broker.PartitionMetadata
@@ -70,6 +87,7 @@ const (
 	CodeOffsetOutOfRange         ErrorCode = "offset_out_of_range"
 	CodeUnknownTopicOrPartition  ErrorCode = "unknown_topic_or_partition"
 	CodeBrokerConflict           ErrorCode = "broker_conflict"
+	CodeStaleBrokerSession       ErrorCode = "stale_broker_session"
 	CodeTopicAlreadyExists       ErrorCode = "topic_already_exists"
 	CodePendingTopicConflict     ErrorCode = "pending_topic_conflict"
 	CodeNoBrokers                ErrorCode = "no_brokers"

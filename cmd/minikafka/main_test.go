@@ -144,7 +144,7 @@ func TestStartupMetadataFailure(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/brokers":
-			fmt.Fprint(w, "{}")
+			fmt.Fprint(w, `{"session":"test-session"}`)
 		case "/metadata":
 			requests.Add(1)
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -157,6 +157,61 @@ func TestStartupMetadataFailure(t *testing.T) {
 	_, diag := invoke(t, []string{"broker", "--id", "0", "--listen", "127.0.0.1:0", "--advertise", "127.0.0.1:9091", "--controller", ctl.URL, "--data-dir", t.TempDir()}, "", 1)
 	if requests.Load() != 1 || strings.Contains(diag, "broker 0 ready") || !strings.Contains(diag, "restore broker metadata") {
 		t.Fatal(diag)
+	}
+}
+
+func TestBrokerSendsHeartbeats(t *testing.T) {
+	bc, err := transport.NewHTTPBrokerClient(time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	core, err := controller.New(bc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := transport.NewControllerServer(core)
+	heartbeats := make(chan struct{}, 2)
+	ctl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/brokers/heartbeat" {
+			api.ServeHTTP(w, r)
+			return
+		}
+		rec := httptest.NewRecorder()
+		api.ServeHTTP(rec, r)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(rec.Code)
+		_, _ = w.Write(rec.Body.Bytes())
+		if rec.Code != http.StatusOK {
+			t.Errorf("heartbeat response: HTTP %d %s", rec.Code, rec.Body)
+			return
+		}
+		select {
+		case heartbeats <- struct{}{}:
+		default:
+		}
+	}))
+	defer ctl.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var out, diag bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		args := []string{"broker", "--id", "1", "--listen", "127.0.0.1:0", "--advertise", "127.0.0.1:9091", "--controller", ctl.URL, "--in-memory"}
+		done <- run(ctx, args, strings.NewReader(""), &out, &diag)
+	}()
+	for range 2 {
+		select {
+		case <-heartbeats:
+		case code := <-done:
+			t.Fatalf("broker exited with status %d: %s", code, diag.String())
+		case <-ctx.Done():
+			t.Fatal("broker did not send periodic heartbeats")
+		}
+	}
+	cancel()
+	if code := <-done; code != 0 {
+		t.Fatalf("broker shutdown: status %d: %s", code, diag.String())
 	}
 }
 
