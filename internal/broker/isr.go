@@ -26,6 +26,7 @@ func (p *Partition) hasMinISR() bool {
 }
 
 type followerProgress struct {
+	session              string
 	end                  int64
 	leaderEndAtLastFetch int64
 	lastFetch            time.Time

@@ -20,8 +20,7 @@ type ReplicaFetcher interface {
 }
 
 // RunReplication maintains leader ISR and discovers follower assignments.
-// Placements and registered addresses are immutable in the current controller.
-// Known workers therefore keep pulling during a controller outage.
+// Managed partitions use RunLeadership to follow epoch changes.
 func (b *Broker) RunReplication(ctx context.Context, controller MetadataReader, fetcher ReplicaFetcher, logger *slog.Logger) {
 	started := make(map[TopicPartition]bool)
 	var workers sync.WaitGroup
@@ -36,7 +35,7 @@ func (b *Broker) RunReplication(ctx context.Context, controller MetadataReader, 
 			}
 			for _, m := range snapshot.Partitions {
 				tp := m.TopicPartition
-				if started[tp] || m.Leader == b.ID || !slices.Contains(m.Replicas, b.ID) {
+				if m.Epoch != 0 || started[tp] || m.Leader == b.ID || !slices.Contains(m.Replicas, b.ID) {
 					continue
 				}
 				leader, ok := leaders[m.Leader]

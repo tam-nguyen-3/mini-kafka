@@ -58,12 +58,16 @@ type topicPlan struct {
 // Methods are safe for concurrent use; a Controller must not be copied.
 // All state is lost on restart. Broker liveness affects new placements only.
 type Controller struct {
+	// LeaderElection enables leased leadership for new topics. Set before use.
+	LeaderElection bool
+
 	client     BrokerClient
 	createGate chan struct{}
 	mu         sync.RWMutex
 	brokers    map[broker.BrokerID]brokerRegistration
 	pending    map[string]topicPlan
 	published  map[string][]broker.PartitionMetadata
+	elections  map[broker.TopicPartition]*partitionLeadership
 }
 
 // New creates a controller, rejecting a nil BrokerClient.
@@ -77,6 +81,7 @@ func New(client BrokerClient) (*Controller, error) {
 		brokers:    make(map[broker.BrokerID]brokerRegistration),
 		pending:    make(map[string]topicPlan),
 		published:  make(map[string][]broker.PartitionMetadata),
+		elections:  make(map[broker.TopicPartition]*partitionLeadership),
 	}, nil
 }
 
@@ -127,6 +132,9 @@ func (c *Controller) CreateTopic(ctx context.Context, name string, numPartitions
 			ids[j] = target.ID
 		}
 		partitions[i] = broker.PartitionMetadata{TopicPartition: a.tp, Leader: ids[0], Replicas: ids}
+		if c.LeaderElection {
+			partitions[i].Epoch = 1
+		}
 		for _, target := range a.replicas {
 			if err := ctx.Err(); err != nil {
 				return fmt.Errorf("assign %s to broker %d: %w", a.tp, target.ID, err)
@@ -142,6 +150,11 @@ func (c *Controller) CreateTopic(ctx context.Context, name string, numPartitions
 		return fmt.Errorf("publish topic %q: %w", name, err)
 	}
 	c.published[name] = partitions
+	for i, p := range partitions {
+		if p.Epoch != 0 {
+			c.elections[p.TopicPartition] = &partitionLeadership{index: i, proofs: make(map[broker.BrokerID]replicaProof)}
+		}
+	}
 	delete(c.pending, name)
 	return nil
 }
@@ -195,9 +208,13 @@ func (c *Controller) sortedBrokers() []broker.BrokerInfo {
 // partition number. Pending partitions are hidden, even if stored on brokers.
 func (c *Controller) Metadata() broker.ClusterMetadata {
 	c.mu.RLock()
+	now := time.Now()
 	metadata := broker.ClusterMetadata{Brokers: c.sortedBrokers(), Partitions: make([]broker.PartitionMetadata, 0)}
 	for _, partitions := range c.published {
 		for _, p := range partitions {
+			if p.Epoch != 0 {
+				p.Unavailable = c.elections[p.TopicPartition].leaderUnavailable(p.Leader, c.brokers[p.Leader], now)
+			}
 			p.Replicas = slices.Clone(p.Replicas)
 			metadata.Partitions = append(metadata.Partitions, p)
 		}

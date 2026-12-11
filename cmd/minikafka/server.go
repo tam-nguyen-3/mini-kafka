@@ -43,6 +43,7 @@ func serve(ctx context.Context, command string, o options, diag *output) (result
 		if err != nil {
 			return err
 		}
+		core.LeaderElection = o.leaderElection
 		handler = transport.NewControllerServer(core)
 	} else {
 		o.advertise, err = transport.NormalizeAddress(o.advertise)
@@ -93,7 +94,8 @@ func serve(ctx context.Context, command string, o options, diag *output) (result
 		session, startupErr := mc.RegisterBrokerSession(ctx, id, o.advertise)
 		if startupErr != nil {
 			startupErr = fmt.Errorf("register broker: %w", startupErr)
-		} else if !o.inMemory {
+		} else {
+			core.ConfigureLeadership(mc, session)
 			var snapshot broker.ClusterMetadata
 			snapshot, startupErr = mc.Metadata(ctx)
 			if startupErr == nil {
@@ -116,6 +118,7 @@ func serve(ctx context.Context, command string, o options, diag *output) (result
 		workers.Go(func() { core.RunCheckpoints(workerCtx, logger) })
 		workers.Go(func() { core.RunReplication(workerCtx, mc, bc, logger) })
 		workers.Go(func() { runHeartbeats(workerCtx, mc, id, session, logger) })
+		workers.Go(func() { core.RunLeadership(workerCtx, bc, logger) })
 		defer func() {
 			cancelWorkers()
 			workers.Wait()

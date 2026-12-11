@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -144,7 +145,8 @@ func TestBrokerHeartbeatHTTP(t *testing.T) {
 	if len(status.Brokers) != 1 || status.Brokers[0].ID != 1 || !status.Brokers[0].Online {
 		t.Fatalf("broker status: %+v", status)
 	}
-  
+}
+
 func TestProduceWithAcksRequiresConfirmation(t *testing.T) {
 	oldBroker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, protocol.ProduceResponse{Offset: 7})
@@ -158,6 +160,51 @@ func TestProduceWithAcksRequiresConfirmation(t *testing.T) {
 	}
 	_, err := c.ProduceWithAcks(t.Context(), target, tp, "", "all acks", protocol.AcksAll)
 	requireError(t, err, broker.ErrProduceUnconfirmed)
+}
+
+func TestLeaderElectionHTTPCommit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	bc := brokerClient(t, time.Second)
+	core, err := controller.New(bc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	core.LeaderElection = true
+	cs := httptest.NewServer(NewControllerServer(core))
+	defer cs.Close()
+	mc := controllerClient(t, cs.URL)
+	var targets []broker.BrokerInfo
+	var workers sync.WaitGroup
+	defer func() { cancel(); workers.Wait() }()
+	for _, id := range []broker.BrokerID{1, 2} {
+		b := &broker.Broker{ID: id}
+		server := httptest.NewServer(NewBrokerServer(b))
+		t.Cleanup(server.Close)
+		target := broker.BrokerInfo{ID: id, Addr: server.URL}
+		targets = append(targets, target)
+		session, err := mc.RegisterBrokerSession(ctx, id, target.Addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.ConfigureLeadership(mc, session)
+		workers.Go(func() { b.RunLeadership(ctx, bc, slog.New(slog.DiscardHandler)) })
+	}
+	tp := broker.TopicPartition{Topic: "leased"}
+	if err := mc.CreateTopic(ctx, tp.Topic, 1, 2); err != nil {
+		t.Fatal(err)
+	}
+	if offset, err := bc.ProduceWithAcks(ctx, targets[0], tp, "", "replicated", protocol.AcksAll); err != nil || offset != 0 {
+		t.Fatalf("leased all-acks produce: offset=%d err=%v", offset, err)
+	}
+	fetched, err := bc.Fetch(ctx, targets[0], tp, 0, 1)
+	if err != nil || fetched.HighWatermark == nil || *fetched.HighWatermark != 1 || len(fetched.Records) != 1 {
+		t.Fatalf("committed HTTP fetch: %+v err=%v", fetched, err)
+	}
+	follower, err := bc.LocalFetch(ctx, targets[1], tp, 0, 1)
+	if err != nil || !slices.Equal(fetched.Records, follower.Records) {
+		t.Fatalf("follower HTTP fetch: %+v err=%v", follower, err)
+	}
 }
 
 func TestClusterHTTPRoundTrip(t *testing.T) {

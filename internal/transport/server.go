@@ -144,7 +144,16 @@ func NewBrokerServerWithLogger(b *broker.Broker, logger *slog.Logger) http.Handl
 				writeError(w, fmt.Errorf("%w: invalid followerId", ErrInvalidRequest))
 				return
 			}
-			result, err = b.ReplicaFetch(req.TopicPartition, broker.BrokerID(id), req.Offset, req.MaxRecords)
+			var epoch uint64
+			if raw := r.URL.Query().Get("epoch"); raw != "" {
+				epoch, parseErr = strconv.ParseUint(raw, 10, 64)
+				if parseErr != nil {
+					writeError(w, fmt.Errorf("%w: invalid leader epoch", ErrInvalidRequest))
+					return
+				}
+			}
+			report := broker.ReplicaReport{Epoch: epoch, Session: r.URL.Query().Get("session"), Digest: r.URL.Query().Get("digest")}
+			result, err = b.ReplicaFetchAtEpoch(req.TopicPartition, broker.BrokerID(id), report, req.Offset, req.MaxRecords)
 		}
 		logOutcome(strings.TrimPrefix(r.URL.Path, "/"), req.TopicPartition, req.Offset, len(result.Records), err)
 		if err != nil {
@@ -182,7 +191,7 @@ func NewBrokerServerWithLogger(b *broker.Broker, logger *slog.Logger) http.Handl
 			var err error
 			switch req.Acks {
 			case "", protocol.AcksLeader:
-				response.Offset, err = b.Produce(req.TopicPartition, req.Key, req.Value)
+				response.Offset, err = b.ProduceContext(r.Context(), req.TopicPartition, req.Key, req.Value)
 			case protocol.AcksAll:
 				ctx, cancel := context.WithTimeout(r.Context(), maxProduceAckWait)
 				defer cancel()
@@ -289,6 +298,18 @@ func NewControllerServer(c *controller.Controller) http.Handler {
 		}},
 		"/brokers/status": {"GET", func(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 200, protocol.BrokerStatusResponse{Brokers: c.BrokerStatuses()})
+		}},
+		"/leadership": {"POST", func(w http.ResponseWriter, r *http.Request) {
+			var req broker.LeadershipRequest
+			if !decodeBody(w, r, &req, "topic", "partition", "brokerId", "session", "epoch") {
+				return
+			}
+			state, err := c.SyncLeadership(req)
+			if err != nil {
+				writeError(w, err)
+				return
+			}
+			writeJSON(w, 200, state)
 		}},
 		"/topics": {"POST", func(w http.ResponseWriter, r *http.Request) {
 			req := protocol.CreateTopicRequest{ReplicationFactor: protocol.DefaultReplicationFactor}

@@ -13,7 +13,7 @@ func newReplicatedProduceBroker(t *testing.T) (*Broker, TopicPartition) {
 	t.Helper()
 	b := &Broker{ID: 1, MinInSyncReplicas: 2, ReplicaLagTimeout: time.Second}
 	tp := TopicPartition{Topic: "acks"}
-	if err := b.AssignPartition(PartitionMetadata{tp, 1, []BrokerID{1, 2, 3}}); err != nil {
+	if err := b.AssignPartition(PartitionMetadata{TopicPartition: tp, Leader: 1, Replicas: []BrokerID{1, 2, 3}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := b.Produce(tp, "", "committed"); err != nil {

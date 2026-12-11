@@ -11,6 +11,10 @@ type Partition struct {
 	progressChanged   chan struct{}
 	minInSyncReplicas int
 	followers         map[BrokerID]*followerProgress
+	electionMu        sync.Mutex // serializes this partition's control RPCs; never acquired under b.mu
+	approved          CommitPoint
+	leaseUntil        time.Time
+	epochReady        bool
 	ID                int
 	Log               *Log
 	metadata          *PartitionMetadata // protected by the owning broker's mutex
@@ -74,8 +78,15 @@ func (p *Partition) installPlacement(m *PartitionMetadata, local BrokerID, minIS
 // A restored checkpoint is an already committed prefix. Only replicas in ISR
 // participate in advancing it, and the ISR must meet the minimum size.
 func (p *Partition) advanceWatermark(leaderEnd int64) {
+	if p.metadata != nil && p.metadata.Epoch != 0 {
+		return // The controller must approve the advance first.
+	}
+	p.applyWatermark(p.watermarkCandidate(leaderEnd))
+}
+
+func (p *Partition) watermarkCandidate(leaderEnd int64) int64 {
 	if !p.hasMinISR() {
-		return
+		return p.highWatermark
 	}
 	end := leaderEnd
 	for _, follower := range p.followers {
@@ -83,6 +94,10 @@ func (p *Partition) advanceWatermark(leaderEnd int64) {
 			end = min(end, follower.end)
 		}
 	}
+	return end
+}
+
+func (p *Partition) applyWatermark(end int64) {
 	if end > p.highWatermark {
 		p.highWatermark = end
 		p.notifyProgress()
