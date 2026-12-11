@@ -126,9 +126,9 @@ func networkError(ctx context.Context, err error) error {
 		return fmt.Errorf("HTTP request: %w", ctx.Err())
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return fmt.Errorf("HTTP request: %w", err)
+		return fmt.Errorf("HTTP request: %w", errors.Join(broker.ErrBrokerUnreachable, err))
 	}
-	return fmt.Errorf("HTTP request: %w", errors.Join(ErrUnavailable, err))
+	return fmt.Errorf("HTTP request: %w", errors.Join(ErrUnavailable, broker.ErrBrokerUnreachable, err))
 }
 func (c *HTTPBrokerClient) call(ctx context.Context, target broker.BrokerInfo, method, path string, body, out any, required ...string) error {
 	base, err := NormalizeAddress(target.Addr)
@@ -146,8 +146,16 @@ func (c *HTTPBrokerClient) AssignPartition(ctx context.Context, target broker.Br
 
 // Produce sends one append attempt; an error may hide a successful append.
 func (c *HTTPBrokerClient) Produce(ctx context.Context, target broker.BrokerInfo, tp broker.TopicPartition, key, value string) (int64, error) {
+	return c.ProduceWithAcks(ctx, target, tp, key, value, "")
+}
+
+// ProduceWithAcks sends one append attempt in the requested acknowledgment mode.
+func (c *HTTPBrokerClient) ProduceWithAcks(ctx context.Context, target broker.BrokerInfo, tp broker.TopicPartition, key, value, acks string) (int64, error) {
 	var out protocol.ProduceResponse
-	err := c.call(ctx, target, "POST", "/produce", protocol.ProduceRequest{TopicPartition: tp, Key: key, Value: value}, &out, "offset")
+	err := c.call(ctx, target, "POST", "/produce", protocol.ProduceRequest{TopicPartition: tp, Key: key, Value: value, Acks: acks}, &out, "offset")
+	if err == nil && acks == protocol.AcksAll && out.Acks != protocol.AcksAll {
+		return 0, fmt.Errorf("%w: broker did not confirm acks=all", broker.ErrProduceUnconfirmed)
+	}
 	return out.Offset, err
 }
 
@@ -161,8 +169,17 @@ func (c *HTTPBrokerClient) LocalFetch(ctx context.Context, target broker.BrokerI
 }
 
 func (c *HTTPBrokerClient) ReplicaFetch(ctx context.Context, target broker.BrokerInfo, follower broker.BrokerID, tp broker.TopicPartition, offset int64, maxRecords int) (broker.FetchResult, error) {
+	return c.ReplicaFetchAtEpoch(ctx, target, follower, tp, broker.ReplicaReport{}, offset, maxRecords)
+}
+
+func (c *HTTPBrokerClient) ReplicaFetchAtEpoch(ctx context.Context, target broker.BrokerInfo, follower broker.BrokerID, tp broker.TopicPartition, report broker.ReplicaReport, offset int64, maxRecords int) (broker.FetchResult, error) {
 	q := fetchQuery(tp, offset, maxRecords)
 	q.Set("followerId", strconv.Itoa(int(follower)))
+	if report.Epoch != 0 {
+		q.Set("epoch", strconv.FormatUint(report.Epoch, 10))
+		q.Set("session", report.Session)
+		q.Set("digest", report.Digest)
+	}
 	return c.fetch(ctx, target, "/replica-fetch", q)
 }
 
@@ -188,6 +205,28 @@ func (c *HTTPBrokerClient) State(ctx context.Context, target broker.BrokerInfo) 
 func (c *HTTPControllerClient) RegisterBroker(ctx context.Context, id broker.BrokerID, addr string) error {
 	var out protocol.EmptyResponse
 	return request(ctx, c.client, c.baseURL, "POST", "/brokers", protocol.RegisterBrokerRequest{ID: id, Addr: addr}, &out)
+}
+
+// RegisterBrokerSession advertises a broker and obtains its heartbeat session.
+func (c *HTTPControllerClient) RegisterBrokerSession(ctx context.Context, id broker.BrokerID, addr string) (string, error) {
+	var out protocol.RegisterBrokerResponse
+	err := request(ctx, c.client, c.baseURL, "POST", "/brokers", protocol.RegisterBrokerRequest{ID: id, Addr: addr}, &out, "session")
+	if err == nil && out.Session == "" {
+		err = errors.New("empty broker session in registration response")
+	}
+	return out.Session, err
+}
+
+func (c *HTTPControllerClient) Heartbeat(ctx context.Context, id broker.BrokerID, session string) error {
+	var out protocol.EmptyResponse
+	req := protocol.BrokerHeartbeatRequest{ID: id, Session: session}
+	return request(ctx, c.client, c.baseURL, "POST", "/brokers/heartbeat", req, &out)
+}
+
+func (c *HTTPControllerClient) SyncLeadership(ctx context.Context, req broker.LeadershipRequest) (broker.LeadershipState, error) {
+	var out broker.LeadershipState
+	err := request(ctx, c.client, c.baseURL, "POST", "/leadership", req, &out, "placement", "committed", "leader", "lease")
+	return out, err
 }
 
 // CreateTopic waits for all assignments; failures may leave a pending plan.

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -111,6 +112,98 @@ func requireError(t *testing.T, err, want error) {
 	t.Helper()
 	if !errors.Is(err, want) {
 		t.Fatalf("got %v; want errors.Is(_, %v)", err, want)
+	}
+}
+
+func TestBrokerHeartbeatHTTP(t *testing.T) {
+	core, err := controller.New(brokerClient(t, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(NewControllerServer(core))
+	defer server.Close()
+	client := controllerClient(t, server.URL)
+	ctx := t.Context()
+	register := func() string {
+		t.Helper()
+		session, err := client.RegisterBrokerSession(ctx, 1, "localhost:9091")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return session
+	}
+	first, current := register(), register()
+	requireError(t, client.Heartbeat(ctx, 1, first), controller.ErrStaleBrokerSession)
+	if err := client.Heartbeat(ctx, 1, current); err != nil {
+		t.Fatal(err)
+	}
+
+	var status protocol.BrokerStatusResponse
+	if err := request(ctx, client.client, client.baseURL, "GET", "/brokers/status", nil, &status, "brokers"); err != nil {
+		t.Fatal(err)
+	}
+	if len(status.Brokers) != 1 || status.Brokers[0].ID != 1 || !status.Brokers[0].Online {
+		t.Fatalf("broker status: %+v", status)
+	}
+}
+
+func TestProduceWithAcksRequiresConfirmation(t *testing.T) {
+	oldBroker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, protocol.ProduceResponse{Offset: 7})
+	}))
+	defer oldBroker.Close()
+	c := brokerClient(t, 0)
+	target := broker.BrokerInfo{Addr: oldBroker.URL}
+	tp := broker.TopicPartition{Topic: "acks"}
+	if offset, err := c.Produce(t.Context(), target, tp, "", "leader ack"); err != nil || offset != 7 {
+		t.Fatalf("leader ack: offset=%d err=%v", offset, err)
+	}
+	_, err := c.ProduceWithAcks(t.Context(), target, tp, "", "all acks", protocol.AcksAll)
+	requireError(t, err, broker.ErrProduceUnconfirmed)
+}
+
+func TestLeaderElectionHTTPCommit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	bc := brokerClient(t, time.Second)
+	core, err := controller.New(bc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	core.LeaderElection = true
+	cs := httptest.NewServer(NewControllerServer(core))
+	defer cs.Close()
+	mc := controllerClient(t, cs.URL)
+	var targets []broker.BrokerInfo
+	var workers sync.WaitGroup
+	defer func() { cancel(); workers.Wait() }()
+	for _, id := range []broker.BrokerID{1, 2} {
+		b := &broker.Broker{ID: id}
+		server := httptest.NewServer(NewBrokerServer(b))
+		t.Cleanup(server.Close)
+		target := broker.BrokerInfo{ID: id, Addr: server.URL}
+		targets = append(targets, target)
+		session, err := mc.RegisterBrokerSession(ctx, id, target.Addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.ConfigureLeadership(mc, session)
+		workers.Go(func() { b.RunLeadership(ctx, bc, slog.New(slog.DiscardHandler)) })
+	}
+	tp := broker.TopicPartition{Topic: "leased"}
+	if err := mc.CreateTopic(ctx, tp.Topic, 1, 2); err != nil {
+		t.Fatal(err)
+	}
+	if offset, err := bc.ProduceWithAcks(ctx, targets[0], tp, "", "replicated", protocol.AcksAll); err != nil || offset != 0 {
+		t.Fatalf("leased all-acks produce: offset=%d err=%v", offset, err)
+	}
+	fetched, err := bc.Fetch(ctx, targets[0], tp, 0, 1)
+	if err != nil || fetched.HighWatermark == nil || *fetched.HighWatermark != 1 || len(fetched.Records) != 1 {
+		t.Fatalf("committed HTTP fetch: %+v err=%v", fetched, err)
+	}
+	follower, err := bc.LocalFetch(ctx, targets[1], tp, 0, 1)
+	if err != nil || !slices.Equal(fetched.Records, follower.Records) {
+		t.Fatalf("follower HTTP fetch: %+v err=%v", follower, err)
 	}
 }
 

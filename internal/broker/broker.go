@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -30,13 +31,20 @@ var ErrInvalidClock = errors.New("record clock must not be nil")
 // Broker holds local partition storage. Its zero value is ready for assignment.
 // A Broker must not be copied after first use.
 type Broker struct {
-	ID              BrokerID
+	ID BrokerID
+	// ReplicaLagTimeout must be set before use. Zero selects the default.
+	ReplicaLagTimeout time.Duration
+	// MinInSyncReplicas must be set before use. Zero selects the default.
+	MinInSyncReplicas int
+
 	mu              sync.RWMutex
 	partitions      map[TopicPartition]*Partition
 	now             func() time.Time
 	dataDir         string // broker-specific directory; empty selects memory mode
 	closed          bool
 	closeErr        error
+	leadership      LeadershipClient
+	session         string
 	checkpointMu    sync.Mutex // serializes checkpoint snapshots and replacements
 	savedWatermarks map[TopicPartition]int64
 }
@@ -67,13 +75,13 @@ func (b *Broker) AssignPartition(m PartitionMetadata) error {
 		return err
 	}
 	if p.metadata != nil {
-		if p.metadata.Leader != m.Leader || !slices.Equal(p.metadata.Replicas, m.Replicas) {
+		if p.metadata.Leader != m.Leader || p.metadata.Epoch != m.Epoch || !slices.Equal(p.metadata.Replicas, m.Replicas) {
 			return fmt.Errorf("%w: %s", ErrAssignmentConflict, m.TopicPartition)
 		}
 		return nil
 	}
 	m.Replicas = slices.Clone(m.Replicas)
-	p.installPlacement(&m, b.ID)
+	p.installPlacement(&m, b.ID, b.MinInSyncReplicas)
 	return nil
 }
 
@@ -88,11 +96,21 @@ func (b *Broker) RestoreMetadata(snapshot ClusterMetadata) error {
 	updates := make(map[*Partition]*PartitionMetadata)
 	for _, m := range snapshot.Partitions {
 		p := b.partitions[m.TopicPartition]
-		if p == nil || p.metadata != nil || !slices.Contains(m.Replicas, b.ID) {
+		if !slices.Contains(m.Replicas, b.ID) || p != nil && p.metadata != nil {
+			continue
+		}
+		if p == nil && m.Epoch == 0 {
 			continue
 		}
 		if err := m.validateFor(b.ID); err != nil {
 			return err
+		}
+		if p == nil {
+			var err error
+			p, err = b.openPartition(m.TopicPartition)
+			if err != nil {
+				return err
+			}
 		}
 		m.Replicas = slices.Clone(m.Replicas)
 		if _, exists := updates[p]; exists {
@@ -101,7 +119,7 @@ func (b *Broker) RestoreMetadata(snapshot ClusterMetadata) error {
 		updates[p] = &m
 	}
 	for p, metadata := range updates {
-		p.installPlacement(metadata, b.ID)
+		p.installPlacement(metadata, b.ID, b.MinInSyncReplicas)
 	}
 	return nil
 }
@@ -157,6 +175,7 @@ func (b *Broker) Close() error {
 func (b *Broker) closePartitions(prior error) error {
 	failures := []error{prior}
 	for tp, p := range b.partitions {
+		p.notifyProgress()
 		if err := p.Close(); err != nil {
 			failures = append(failures, fmt.Errorf("close %s: %w", tp, err))
 		}
@@ -168,23 +187,45 @@ func (b *Broker) closePartitions(prior error) error {
 // It returns an error wrapping ErrUnknownTopicOrPartition if tp is not hosted.
 // Storage and lifecycle failures propagate from the partition's log.
 func (b *Broker) Produce(tp TopicPartition, key, value string) (int64, error) {
+	return b.ProduceContext(context.Background(), tp, key, value)
+}
+
+func (b *Broker) ProduceContext(ctx context.Context, tp TopicPartition, key, value string) (int64, error) {
+	_, offset, _, err := b.appendRecord(ctx, tp, key, value, false)
+	return offset, err
+}
+
+func (b *Broker) appendRecord(ctx context.Context, tp TopicPartition, key, value string, requireMinISR bool) (*Partition, int64, uint64, error) {
+	b.prepareLeadership(ctx, tp)
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	if b.closed {
-		return 0, ErrClosed
+		return nil, 0, 0, ErrClosed
 	}
 	p, err := b.leaderPartition(tp)
 	if err != nil {
-		return 0, err
+		return nil, 0, 0, err
 	}
 	p.progressMu.Lock()
 	defer p.progressMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, 0, 0, err
+	}
+	if !p.canServe(time.Now()) {
+		return nil, 0, 0, ErrNotLeader
+	}
+	if requireMinISR && !p.hasMinISR() {
+		return nil, 0, 0, fmt.Errorf("produce %s: %w (minimum %d)", tp, ErrNotEnoughReplicas, p.minInSyncReplicas)
+	}
 	record, err := p.Append(key, value)
 	if err != nil {
-		return 0, fmt.Errorf("produce %s: %w", tp, err)
+		return nil, 0, 0, fmt.Errorf("produce %s: %w", tp, err)
+	}
+	if !p.canServe(time.Now()) {
+		return nil, 0, 0, fmt.Errorf("produce %s: %w (leader lease expired during append)", tp, ErrProduceUnconfirmed)
 	}
 	p.advanceWatermark(record.Offset + 1)
-	return record.Offset, nil
+	return p, record.Offset, p.metadata.Epoch, nil
 }
 
 // AppendReplica applies a record fetched from source to a local follower log.
@@ -198,7 +239,7 @@ func (b *Broker) AppendReplica(tp TopicPartition, source BrokerID, record Record
 	if !exists {
 		return fmt.Errorf("%w: %s", ErrUnknownTopicOrPartition, tp)
 	}
-	if p.metadata == nil || p.metadata.Leader == b.ID || p.metadata.Leader != source {
+	if p.metadata == nil || p.metadata.Epoch != 0 || p.metadata.Leader == b.ID || p.metadata.Leader != source {
 		return fmt.Errorf("%w: %s from broker %d on broker %d", ErrReplicaAssignment, tp, source, b.ID)
 	}
 	if err := p.AppendReplica(record); err != nil {
@@ -255,12 +296,12 @@ func (b *Broker) FetchWithLEO(tp TopicPartition, offset int64, maxRecords int) (
 	return FetchResult{Records: records, LogEndOffset: leo}, err
 }
 
-// PartitionState describes a hosted partition's next append offset, without
-// exposing its mutable storage.
+// PartitionState describes a hosted partition's log and replication progress.
 type PartitionState struct {
 	TopicPartition
-	LogEndOffset  int64  `json:"logEndOffset"`
-	HighWatermark *int64 `json:"highWatermark,omitempty"` // present on the leader
+	LogEndOffset  int64      `json:"logEndOffset"`
+	HighWatermark *int64     `json:"highWatermark,omitempty"` // present on the leader
+	ISR           []BrokerID `json:"isr,omitempty"`           // present on the leader
 }
 
 // State returns a fresh slice of hosted partitions, sorted by topic and then
@@ -275,6 +316,12 @@ func (b *Broker) State() []PartitionState {
 		local := PartitionState{TopicPartition: tp, LogEndOffset: p.Log.NextOffset()}
 		if p.metadata != nil && p.metadata.Leader == b.ID {
 			local.HighWatermark = new(p.highWatermark)
+			local.ISR = append(local.ISR, b.ID)
+			for _, id := range p.metadata.Replicas[1:] {
+				if p.followers[id].inSync {
+					local.ISR = append(local.ISR, id)
+				}
+			}
 		}
 		p.progressMu.RUnlock()
 		state = append(state, local)

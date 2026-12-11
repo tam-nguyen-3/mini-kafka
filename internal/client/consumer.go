@@ -203,7 +203,7 @@ type pollRefreshState struct {
 	ownershipErr       error
 }
 
-// fetchOne resolves a route on demand and retries only an ownership rejection.
+// fetchOne resolves a route on demand and retries reads after an ownership or connection failure.
 // It leaves response validation and position changes to Poll.
 func (c *Consumer) fetchOne(ctx context.Context, tp broker.TopicPartition, offset int64, refresh *pollRefreshState) (broker.FetchResult, error) {
 	target, err := c.owner(tp)
@@ -224,7 +224,8 @@ func (c *Consumer) fetchOne(ctx context.Context, tp broker.TopicPartition, offse
 		return broker.FetchResult{}, err
 	}
 	result, err := c.fetcher.Fetch(ctx, target, tp, offset, 1)
-	if ctx.Err() != nil || !errors.Is(err, broker.ErrUnknownTopicOrPartition) {
+	unreachable := errors.Is(err, broker.ErrBrokerUnreachable)
+	if ctx.Err() != nil || (!unreachable && !errors.Is(err, broker.ErrNotLeader) && !errors.Is(err, broker.ErrUnknownTopicOrPartition)) {
 		return result, err
 	}
 	if !refresh.ownershipAttempted {
@@ -237,14 +238,17 @@ func (c *Consumer) fetchOne(ctx context.Context, tp broker.TopicPartition, offse
 	if refresh.ownershipErr != nil {
 		return broker.FetchResult{}, fmt.Errorf("refresh ownership: %w", refresh.ownershipErr)
 	}
-	target, err = c.owner(tp)
-	if err != nil {
-		return broker.FetchResult{}, err
+	newTarget, routeErr := c.owner(tp)
+	if routeErr != nil {
+		return broker.FetchResult{}, routeErr
+	}
+	if unreachable && newTarget == target {
+		return result, err
 	}
 	if err := ctx.Err(); err != nil {
 		return broker.FetchResult{}, err
 	}
-	return c.fetcher.Fetch(ctx, target, tp, offset, 1)
+	return c.fetcher.Fetch(ctx, newTarget, tp, offset, 1)
 }
 
 func validateFetch(result broker.FetchResult, offset int64) error {

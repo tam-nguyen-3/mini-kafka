@@ -218,9 +218,12 @@ func visited(fs *flag.FlagSet, name string) bool {
 
 type options struct {
 	controller, listen, advertise, key, value string
+	acks                                      string
 	timeout, interval                         time.Duration
+	replicaLagTimeout                         time.Duration
 	id, partitions, count, keys, partition    int
 	replicationFactor                         int
+	minInSyncReplicas                         int
 	from                                      int64
 	follow                                    bool
 	clockOffset, clockStep                    time.Duration
@@ -228,6 +231,7 @@ type options struct {
 	dataDir                                   string
 	inMemory                                  bool
 	playground                                bool
+	leaderElection                            bool
 }
 
 func dispatch(ctx context.Context, args []string, in io.Reader, out, diag *output) error {
@@ -279,15 +283,21 @@ func dispatch(ctx context.Context, args []string, in io.Reader, out, diag *outpu
 	if command != "controller" {
 		fs.StringVar(&o.controller, "controller", "localhost:9090", "controller advertised address")
 	}
+	if command == "produce" || command == "produce-bulk" {
+		fs.StringVar(&o.acks, "acks", protocol.AcksLeader, "acknowledgment mode (1 or all)")
+	}
 	switch command {
 	case "dashboard":
 		fs.StringVar(&o.listen, "listen", "127.0.0.1:8080", "dashboard listener address")
 		fs.BoolVar(&o.playground, "playground", false, "start a dedicated local cluster with interactive fault controls")
 	case "controller":
 		fs.StringVar(&o.listen, "listen", ":9090", "listener bind address")
+		fs.BoolVar(&o.leaderElection, "leader-election", false, "use leased leader election for new topics")
 	case "broker":
 		fs.StringVar(&o.dataDir, "data-dir", "./data", "persistent broker data directory")
 		fs.BoolVar(&o.inMemory, "in-memory", false, "use temporary memory storage instead of disk")
+		fs.DurationVar(&o.replicaLagTimeout, "replica-lag-time-max", broker.DefaultReplicaLagTimeout, "maximum time a follower may go without fetching or catching up")
+		fs.IntVar(&o.minInSyncReplicas, "min-in-sync-replicas", broker.DefaultMinInSyncReplicas, "minimum in-sync replicas for commits, capped at the replication factor")
 		fs.DurationVar(&o.clockOffset, "clock-offset", 0, "simulation: shift record timestamps only")
 		fs.DurationVar(&o.clockStep, "clock-step", 0, "simulation: nonzero fixed step per record, possibly negative")
 		fs.IntVar(&o.id, "id", 0, "required broker ID (any integer)")
@@ -337,6 +347,12 @@ func dispatch(ctx context.Context, args []string, in io.Reader, out, diag *outpu
 			return invalid("--playground starts its own cluster")
 		}
 		if command == "broker" {
+			if o.replicaLagTimeout <= 0 {
+				return invalid("--replica-lag-time-max must be positive")
+			}
+			if o.minInSyncReplicas <= 0 {
+				return invalid("--min-in-sync-replicas must be positive")
+			}
 			if o.inMemory && visited(fs, "data-dir") {
 				return invalid("--in-memory and --data-dir cannot be used together")
 			}
@@ -352,8 +368,11 @@ func dispatch(ctx context.Context, args []string, in io.Reader, out, diag *outpu
 		if o.replicationFactor <= 0 {
 			return invalid("--replication-factor must be positive")
 		}
-	case "produce-bulk":
-		if o.count <= 0 || o.keys <= 0 {
+	case "produce", "produce-bulk":
+		if o.acks != protocol.AcksLeader && o.acks != protocol.AcksAll {
+			return invalid("--acks must be 1 or all")
+		}
+		if command == "produce-bulk" && (o.count <= 0 || o.keys <= 0) {
 			return invalid("--count and --keys must be positive")
 		}
 	case "consume":
@@ -397,15 +416,16 @@ func dispatch(ctx context.Context, args []string, in io.Reader, out, diag *outpu
 type observedProducer struct {
 	*transport.HTTPBrokerClient
 	target broker.BrokerInfo
+	acks   string
 }
 
 func (b *observedProducer) Produce(ctx context.Context, target broker.BrokerInfo, tp broker.TopicPartition, key, value string) (int64, error) {
 	b.target = target
-	return b.HTTPBrokerClient.Produce(ctx, target, tp, key, value)
+	return b.HTTPBrokerClient.ProduceWithAcks(ctx, target, tp, key, value, b.acks)
 }
 
 func produce(ctx context.Context, command, topic string, o options, hasValue bool, in io.Reader, mc *transport.HTTPControllerClient, bc *transport.HTTPBrokerClient, out *output) error {
-	observed := &observedProducer{HTTPBrokerClient: bc}
+	observed := &observedProducer{HTTPBrokerClient: bc, acks: o.acks}
 	p, err := client.NewProducer(mc, observed)
 	if err != nil {
 		return err
@@ -417,10 +437,9 @@ func produce(ctx context.Context, command, topic string, o options, hasValue boo
 	send := func(key, value string) error {
 		partition, offset, err := p.Send(ctx, topic, key, value)
 		if err != nil {
-			// Storage failures can leave a complete record on disk despite returning
-			// an error. Preserve that uncertainty even for a structured response.
+			// A storage or acknowledgment error may come after the append.
 			var remote *transport.RemoteError
-			if partition >= 0 && (!errors.As(err, &remote) || errors.Is(err, broker.ErrStorage)) {
+			if partition >= 0 && (!errors.As(err, &remote) || errors.Is(err, broker.ErrStorage) || errors.Is(err, broker.ErrProduceUnconfirmed)) {
 				return uncertainProduce{fmt.Errorf("produce %q partition %d: %w; outcome may be unknown; no automatic retry (an explicit retry may duplicate)", topic, partition, err)}
 			}
 			return err

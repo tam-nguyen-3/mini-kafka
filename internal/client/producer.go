@@ -73,9 +73,8 @@ func NewProducer(metadata MetadataClient, brokers BrokerClient) (*Producer, erro
 }
 
 // Send selects one partition and appends at its owner. Metadata is loaded lazily
-// and refreshed on a topic miss or a broker's ownership rejection; there is no
-// TTL. Only an explicit ownership rejection permits one refresh and one retry,
-// always for the original partition. All other errors return without retrying.
+// and refreshed on a topic miss, an ownership rejection, or a lost connection.
+// Only an ownership rejection permits an automatic retry of the original append.
 //
 // Cancellation applies to metadata lookup, gate waits, and broker calls. Before
 // partition selection, errors return (-1, -1, err); after selection they return
@@ -121,6 +120,11 @@ func (p *Producer) Send(ctx context.Context, topic, key, value string) (int, int
 		// failures and other errors do not establish that refusal.
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return fail(ctxErr)
+		}
+		if errors.Is(err, broker.ErrBrokerUnreachable) {
+			// Refresh for the next send. This write may already have appended.
+			_ = p.refresh(ctx, topic, true)
+			return fail(err)
 		}
 		ownershipRejected := errors.Is(err, broker.ErrUnknownTopicOrPartition) || errors.Is(err, broker.ErrNotLeader)
 		if attempt != 0 || !ownershipRejected {

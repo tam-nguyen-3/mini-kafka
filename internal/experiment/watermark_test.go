@@ -57,10 +57,12 @@ func TestHighWatermarkWithSlowFollower(t *testing.T) {
 		})
 	}
 	nodes := make([]broker.BrokerInfo, 3)
+	var leader *broker.Broker
 	for i := range nodes {
-		b := &broker.Broker{ID: broker.BrokerID(i + 1)}
+		b := &broker.Broker{ID: broker.BrokerID(i + 1), ReplicaLagTimeout: 2 * time.Second}
 		handler := transport.NewBrokerServer(b)
 		if b.ID == 1 {
+			leader = b
 			handler = gateSlowFollower(handler)
 		}
 		server := httptest.NewServer(handler)
@@ -86,14 +88,16 @@ func TestHighWatermarkWithSlowFollower(t *testing.T) {
 			}
 		}
 	}
-	await := func(target broker.BrokerInfo, leo int64, hw *int64) {
+	await := func(target broker.BrokerInfo, leo int64, hw *int64, isr ...broker.BrokerID) {
 		t.Helper()
 		for {
 			state, err := bc.State(ctx, target)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(state) == 1 && state[0].LogEndOffset == leo && (hw == nil || (state[0].HighWatermark != nil && *state[0].HighWatermark == *hw)) {
+			if len(state) == 1 && state[0].LogEndOffset == leo &&
+				(hw == nil || (state[0].HighWatermark != nil && *state[0].HighWatermark == *hw)) &&
+				(len(isr) == 0 || slices.Equal(state[0].ISR, isr)) {
 				return
 			}
 			select {
@@ -113,7 +117,7 @@ func TestHighWatermarkWithSlowFollower(t *testing.T) {
 	}
 	produce(256, 1000)
 	await(nodes[2], 1000, nil)
-	await(nodes[0], 1000, new(int64(256)))
+	await(nodes[0], 1000, new(int64(256)), 1, 2, 3)
 	prefix, err := bc.Fetch(ctx, nodes[0], tp, 250, 1000)
 	if err != nil || len(prefix.Records) != 6 || prefix.Records[5].Offset != 255 {
 		t.Fatalf("boundary fetch %+v: %v", prefix, err)
@@ -136,8 +140,10 @@ func TestHighWatermarkWithSlowFollower(t *testing.T) {
 	if err != nil || len(poll.Records) != 0 || len(poll.PartitionErrors) != 0 {
 		t.Fatalf("uncommitted poll: %+v %v", poll, err)
 	}
-	close(release)
-	await(nodes[0], 1000, new(int64(1000)))
+	// Start the leader's sweep after observing the stall so the assertions
+	// before expiration do not depend on how fast the HTTP appends run.
+	workers.Go(func() { leader.RunReplication(ctx, mc, bc, slog.New(slog.DiscardHandler)) })
+	await(nodes[0], 1000, new(int64(1000)), 1, 3)
 	poll, err = consumer.Poll(ctx, 1000)
 	if err != nil || len(poll.Records) != 744 || len(poll.PartitionErrors) != 0 {
 		t.Fatalf("resumed poll: count %d, errors %+v %v", len(poll.Records), poll.PartitionErrors, err)
@@ -147,6 +153,8 @@ func TestHighWatermarkWithSlowFollower(t *testing.T) {
 			t.Fatalf("resumed consumer record %d: %+v", i, r)
 		}
 	}
+	close(release)
+	await(nodes[0], 1000, new(int64(1000)), 1, 2, 3)
 	for _, node := range nodes[1:] {
 		got, err := bc.LocalFetch(ctx, node, tp, 0, 1000)
 		if err != nil || !slices.Equal(got.Records, all.Records) {

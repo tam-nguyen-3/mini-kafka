@@ -14,7 +14,7 @@ import (
 func TestReplicaProgressValidation(t *testing.T) {
 	b := &Broker{ID: 1}
 	tp := TopicPartition{Topic: "reports"}
-	if err := b.AssignPartition(PartitionMetadata{tp, 1, []BrokerID{1, 2, 3}}); err != nil {
+	if err := b.AssignPartition(PartitionMetadata{TopicPartition: tp, Leader: 1, Replicas: []BrokerID{1, 2, 3}}); err != nil {
 		t.Fatal(err)
 	}
 	for range 3 {
@@ -67,7 +67,7 @@ func TestRecoverPeriodicWatermark(t *testing.T) {
 			t.Fatal(err)
 		}
 		tp := TopicPartition{Topic: "checkpoint"}
-		placement := PartitionMetadata{tp, 1, []BrokerID{1, 2, 3}}
+		placement := PartitionMetadata{TopicPartition: tp, Leader: 1, Replicas: []BrokerID{1, 2, 3}}
 		if err := b.AssignPartition(placement); err != nil {
 			t.Fatal(err)
 		}

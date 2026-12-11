@@ -2,7 +2,7 @@
 
 A from-scratch Go project for learning distributed messaging. Mini-Kafka splits topics into ordered partitions stored by independent broker processes. A controller manages partition ownership; producers and consumers communicate directly with the owning brokers over HTTP/JSON.
 
-**Current status:** distribution, partition ordering, disk persistence, and pull-based partition replication are implemented, with CLI inspection and repeatable failure experiments. Brokers persist records by default and recover their local partitions at startup. Automatic failover and consumer groups are planned. This project uses its own protocol and is not compatible with Apache Kafka clients.
+**Current status:** distribution, partition ordering, disk persistence, and pull-based partition replication are implemented, with CLI inspection and repeatable failure experiments. Brokers persist records by default and recover their local partitions at startup. Partition leader election is available as a controller option. Consumer groups are planned. This project uses its own protocol and is not compatible with Apache Kafka clients.
 
 ## Requirements
 
@@ -78,8 +78,11 @@ To assign two brokers to each partition of a new topic, run:
 /tmp/minikafka topic create payments --partitions 3 --replication-factor 2 --controller 127.0.0.1:9090
 ```
 
-The replication factor defaults to 1 and is limited by the number of registered brokers. With brokers 1, 2, and 3, the replica lists are `[1,2]`, `[2,3]`, and `[3,1]`. The first broker is the leader. Each assigned broker opens an independent log. Each broker caches the placement from the controller. Only the broker matching the leader ID accepts writes. A direct write to a follower returns HTTP 409 with code `not_leader` before appending. The storage inspector can read any local copy. The leader acknowledges each local append immediately. Each follower independently fetches from its local log-end offset and copies the leader’s offsets, timestamps, keys, and values. A follower can briefly lag behind a successful produce.
+The replication factor defaults to 1. For new placements, it cannot exceed the number of online brokers. With brokers 1, 2, and 3 online and a replication factor of 2, the replica lists are [1,2], [2,3], and [3,1]. The first broker in each list is the leader.
 
+Brokers cache the controller’s placement and keep separate logs for their assigned replicas. Only the leader accepts writes. A write sent to a follower returns HTTP 409 (not_leader) before appending. The storage inspector can read any local replica.
+
+Each follower fetches from its own log-end offset and preserves the leader’s offsets, timestamps, keys, and values. With the default acks=1, the leader acknowledges a write as soon as it appends locally, so followers may still be catching up.
 Produce two records with the same key and read them back:
 
 ```sh
@@ -113,11 +116,17 @@ Commands accept `--help`; network requests accept a positive `--timeout` (normal
 
 ## Consumer visibility and the high watermark
 
-The leader tracks each assigned follower’s reported log-end offset. A follower requesting offset 256 confirms it has appended offsets 0 through 255. The leader advances the partition’s high watermark to the minimum of its own LEO and all follower reports. A follower with no report contributes zero. A single-replica partition commits each successful append immediately.
+The leader tracks each assigned follower’s reported log-end offset. A follower requesting offset 256 confirms it has appended offsets 0 through 255. The leader advances the partition’s high watermark to the minimum LEO among its in-sync replicas (ISR), including itself. On assignment or restart, each follower gets one timeout window to report fresh progress. During that window, a follower with no report contributes zero.
+
+The broker flag `--replica-lag-time-max` sets the timeout and defaults to `30s`. The leader removes a follower from ISR if it goes that long without a valid fetch or without catching up to a log end the leader observed during replication. A removed follower can still fetch and rejoin after catching up through at least the current HW. The leader’s `GET /state` response includes the current `isr` list for each partition it leads.
+
+Set `--min-in-sync-replicas` on the brokers to require a minimum ISR size before the high watermark can advance. It defaults to 1, counts the leader, and is capped at the partition's replication factor. Below the minimum, consumers can still read the previously committed prefix while newer appends wait for replication.
+
+Use `produce --acks=all` or `produce-bulk --acks=all` to wait until the high watermark passes each record's offset and the ISR meets the minimum. The default `--acks=1` acknowledges the local append. For `acks=all`, a write that starts below the minimum is rejected before append with `not_enough_replicas`. If ISR falls below the minimum after append, the producer waits for recovery until its request deadline, subject to a 20-second broker wait limit. A timeout can leave the record appended, and an explicit retry may create a duplicate.
 
 Consumer `GET /fetch` returns records below HW and reports both `highWatermark` and `logEndOffset`. With LEO 1000 and HW 256, a poll at offset 256 returns an empty batch and keeps its position. Replication uses `GET /replica-fetch` with the assigned `followerId` and reads through the physical LEO. The CLI `dump` and dashboard inspector use `GET /local-fetch` to show local records, including pending ones. Consumer and inspection reads never acknowledge replication progress.
 
-Run `go test ./internal/experiment -run '^TestHighWatermarkWithSlowFollower$' -count=1` to hold one follower at 256, append through offset 999, and verify that the same consumer can read the remaining 744 records only after the follower catches up.
+Run `go test ./internal/experiment -run '^TestHighWatermarkWithSlowFollower$' -count=1` to hold one follower at 256 and append through offset 999. The test checks that the consumer receives the remaining 744 records once the slow follower times out, and that the follower rejoins after catching up.
 
 ## Verify replication across three brokers
 
@@ -162,11 +171,25 @@ Files contain one JSON record per newline, including offset, timestamp, key, and
 
 At startup the broker discovers all saved local partitions, replays records into the cache, and resumes offsets before listening or registering. Empty partitions are recovered too. An unterminated final line is truncated and the repair synced. Malformed complete records, missing fields, nonsequential offsets, and invalid storage paths fail startup. Keep unrelated files outside the broker directory.
 
-Persistent brokers write changed leader high watermarks to `hw.checkpoint` in the broker directory every five seconds and on orderly shutdown. After a crash, a replicated partition exposes its checkpointed prefix once the controller confirms leadership. New follower reports can then advance visibility through records committed since the last checkpoint. Existing data directories without a checkpoint start replicated partitions at HW zero. A corrupt checkpoint or a watermark beyond the recovered log end fails startup. The checkpoint file is synced independently of record data files.
+Persistent brokers write changed leader high watermarks to `hw.checkpoint` in the broker directory every five seconds and on orderly shutdown. In fixed-leader mode, a replicated partition exposes its checkpointed prefix after a crash once the controller confirms leadership. New follower reports can then advance visibility through records committed since the last checkpoint. Existing data directories without a checkpoint start replicated partitions at HW zero. A corrupt checkpoint or a watermark beyond the recovered log end fails startup. The checkpoint file is synced independently of record data files.
 
 If a broker alone restarts while its controller stays running, restart it with the same ID, data directory, and advertised address. After registration, the broker refreshes its cached placements from the controller before reporting ready. Recovered logs accept writes only after confirmation of local leadership. For example, stop broker 1 above and rerun its original command; `dump --broker 1` should show the saved records and new appends continue at the previous LEO.
 
-If the controller also restarts, register the same broker IDs and recreate the topics with their original partition counts and replication factors after all brokers are ready. The controller rebuilds placement from the registered brokers. Stop all brokers holding old assignments before rebuilding the controller with different placement. Upgrade brokers and clients together to use the dedicated replica fetch route and the committed consumer fetch response. Consumer positions must be supplied again using `--from`.
+For fixed-leader topics, if the controller also restarts, restart brokers with the same IDs to register fresh heartbeat sessions. Recreate the topics with their original partition counts and replication factors after all brokers are online. Stop all brokers holding old assignments before rebuilding the controller with different placement. Upgrade the controller and brokers together to use heartbeat sessions. Consumer positions must be supplied again using `--from`.
+
+## Broker heartbeats
+
+After registration, each broker sends a heartbeat to the controller every second. The controller considers a broker offline after five seconds without a valid heartbeat. A heartbeat from the current session restores online status. Re-registering the broker creates a new session, so delayed heartbeats from a previous process cannot refresh it.
+
+Read broker status at `GET /brokers/status` on the controller, for example `curl http://127.0.0.1:9090/brokers/status`. Offline brokers remain in cluster metadata. They are excluded when reserving placement for a new topic, while existing partitions and retries of reserved placements retain their original assignments.
+
+## Partition leader election
+
+Start the controller with `--leader-election` to enable failover for new topics. Upgrade the controller and brokers together. A partition leader renews a short serving lease and submits high-watermark advances to the controller. Consumer visibility and `acks=all` use the approved watermark. A leader whose lease expires refuses writes, even if clients can still reach it.
+
+After a heartbeat timeout and the old lease's hold period, the controller can promote an online assigned replica. Its current session must prove a matching log prefix through the approved watermark. With no eligible replica, the partition stays unavailable. Promotion increments the leader epoch, discards uncommitted tails, and rebuilds divergent follower copies from the replacement leader.
+
+Election recovery assumes the controller stays running. It stores leases and approved watermarks in memory. Preserve the broker data directories if the controller loses its state, and recover that state before recreating election-enabled topics. A leader-only acknowledgment can still precede commitment.
 
 A failed or partial write leaves the cache unchanged and blocks further appends to that log until reopening. A complete record can nevertheless survive on disk, so a `storage_error` response from produce has an uncertain outcome. The CLI reports this and does not retry automatically; an explicit retry may duplicate a record. Delayed OS writeback errors may surface later and cannot reliably be reported through the original produce response. Orderly shutdown drains HTTP requests and closes partition files; closing a file does not guarantee pending writes have reached durable storage.
 
@@ -223,7 +246,7 @@ The automated demo runs six scenarios:
 
 The shell script launches the memory-mode experiments; Go code injects network faults and controls process crashes. Separate persistence tests verify record recovery after `SIGKILL` and orderly shutdown. A process crash leaves the OS page cache alive, so these tests do not simulate power loss. Clock simulation changes record timestamps, not the OS clock or timeout timers.
 
-An assigned follower pulls up to 128 records per fetch, immediately requesting the next batch while behind. It polls again after 100 ms when caught up or after a failed fetch. A persistent follower resumes from its recovered log-end offset. Leader assignments are fixed, so a leader outage pauses production and replication for that partition. Clearing a network fault allows subsequent requests to succeed. A persistent broker recovers its saved records; an in-memory broker cannot. The controller is also a single in-memory process.
+An assigned follower pulls up to 128 records per fetch, immediately requesting the next batch while behind in fixed-leader mode. It polls again after 100 ms when caught up or after a failed fetch. A persistent follower resumes from its recovered log-end offset. In fixed-leader mode, a leader outage pauses production and replication for that partition. Clearing a network fault allows subsequent requests to succeed. A persistent broker recovers its saved records; an in-memory broker cannot. The controller is also a single in-memory process.
 
 Ordering exists only within a partition. There is no global record order, and timestamps do not establish one. Consumer positions are local and volatile; no groups or committed offsets exist yet. A lost response may hide a successful append, so retrying a produce manually can create duplicates. Exactly-once delivery is not promised.
 

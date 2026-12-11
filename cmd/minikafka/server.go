@@ -53,6 +53,7 @@ func serve(ctx context.Context, command string, o options, diag *output) (result
 		if err != nil {
 			return err
 		}
+		core.LeaderElection = o.leaderElection
 		handler = transport.NewControllerServer(core)
 	} else {
 		o.advertise, err = transport.NormalizeAddress(o.advertise)
@@ -74,6 +75,8 @@ func serve(ctx context.Context, command string, o options, diag *output) (result
 		if err != nil {
 			return err
 		}
+		core.ReplicaLagTimeout = o.replicaLagTimeout
+		core.MinInSyncReplicas = o.minInSyncReplicas
 		defer func() { result = errors.Join(result, core.Close()) }()
 		recovered = len(core.State())
 		handler = transport.NewBrokerServerWithLogger(core, logger)
@@ -97,10 +100,12 @@ func serve(ctx context.Context, command string, o options, diag *output) (result
 		return nil
 	}
 	if mc != nil {
-		startupErr := mc.RegisterBroker(ctx, broker.BrokerID(o.id), o.advertise)
+		id := broker.BrokerID(o.id)
+		session, startupErr := mc.RegisterBrokerSession(ctx, id, o.advertise)
 		if startupErr != nil {
 			startupErr = fmt.Errorf("register broker: %w", startupErr)
-		} else if !o.inMemory {
+		} else {
+			core.ConfigureLeadership(mc, session)
 			var snapshot broker.ClusterMetadata
 			snapshot, startupErr = mc.Metadata(ctx)
 			if startupErr == nil {
@@ -118,13 +123,15 @@ func serve(ctx context.Context, command string, o options, diag *output) (result
 			}
 			return errors.Join(startupErr, closeErr, serveErr)
 		}
-		replicaCtx, cancelReplication := context.WithCancel(ctx)
-		var replication sync.WaitGroup
-		replication.Go(func() { core.RunCheckpoints(replicaCtx, logger) })
-		replication.Go(func() { core.RunReplication(replicaCtx, mc, bc, logger) })
+		workerCtx, cancelWorkers := context.WithCancel(ctx)
+		var workers sync.WaitGroup
+		workers.Go(func() { core.RunCheckpoints(workerCtx, logger) })
+		workers.Go(func() { core.RunReplication(workerCtx, mc, bc, logger) })
+		workers.Go(func() { runHeartbeats(workerCtx, mc, id, session, logger) })
+		workers.Go(func() { core.RunLeadership(workerCtx, bc, logger) })
 		defer func() {
-			cancelReplication()
-			replication.Wait()
+			cancelWorkers()
+			workers.Wait()
 		}()
 		if o.inMemory {
 			diag.printf("broker %d ready listen=%q advertise=%q; storage=in-memory recovered=0; restart requires explicit reassignment and loses records\n", o.id, listener.Addr().String(), o.advertise)
@@ -157,6 +164,21 @@ func serve(ctx context.Context, command string, o options, diag *output) (result
 			serveErr = nil
 		}
 		return errors.Join(closeErr, serveErr)
+	}
+}
+
+func runHeartbeats(ctx context.Context, mc *transport.HTTPControllerClient, id broker.BrokerID, session string, logger *slog.Logger) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		if err := mc.Heartbeat(ctx, id, session); err != nil && ctx.Err() == nil {
+			logger.Warn("broker heartbeat failed", "error", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
 	}
 }
 
