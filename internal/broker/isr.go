@@ -8,6 +8,23 @@ import (
 // DefaultReplicaLagTimeout is the time a follower can go without fetching or catching up.
 const DefaultReplicaLagTimeout = 30 * time.Second
 
+// DefaultMinInSyncReplicas permits a partition leader to commit on its own.
+const DefaultMinInSyncReplicas = 1
+
+// hasMinISR counts the leader and requires the partition progress lock or exclusive broker access.
+func (p *Partition) hasMinISR() bool {
+	count := 1
+	for _, follower := range p.followers {
+		if count >= p.minInSyncReplicas {
+			return true
+		}
+		if follower.inSync {
+			count++
+		}
+	}
+	return count >= p.minInSyncReplicas
+}
+
 type followerProgress struct {
 	end                  int64
 	leaderEndAtLastFetch int64

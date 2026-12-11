@@ -50,6 +50,8 @@ var errorMappings = []errorMapping{
 	{broker.ErrAssignmentConflict, protocol.CodeAssignmentConflict, http.StatusConflict},
 	{broker.ErrInvalidPlacement, protocol.CodeInvalidPlacement, http.StatusBadRequest},
 	{broker.ErrStorage, protocol.CodeStorageError, http.StatusInternalServerError},
+	{broker.ErrNotEnoughReplicas, protocol.CodeNotEnoughReplicas, http.StatusServiceUnavailable},
+	{broker.ErrProduceUnconfirmed, protocol.CodeProduceUnconfirmed, http.StatusGatewayTimeout},
 	{context.DeadlineExceeded, protocol.CodeDeadlineExceeded, http.StatusGatewayTimeout},
 	{context.Canceled, protocol.CodeCanceled, http.StatusRequestTimeout},
 	{broker.ErrUnknownTopicOrPartition, protocol.CodeUnknownTopicOrPartition, http.StatusNotFound},

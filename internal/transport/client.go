@@ -146,8 +146,16 @@ func (c *HTTPBrokerClient) AssignPartition(ctx context.Context, target broker.Br
 
 // Produce sends one append attempt; an error may hide a successful append.
 func (c *HTTPBrokerClient) Produce(ctx context.Context, target broker.BrokerInfo, tp broker.TopicPartition, key, value string) (int64, error) {
+	return c.ProduceWithAcks(ctx, target, tp, key, value, "")
+}
+
+// ProduceWithAcks sends one append attempt in the requested acknowledgment mode.
+func (c *HTTPBrokerClient) ProduceWithAcks(ctx context.Context, target broker.BrokerInfo, tp broker.TopicPartition, key, value, acks string) (int64, error) {
 	var out protocol.ProduceResponse
-	err := c.call(ctx, target, "POST", "/produce", protocol.ProduceRequest{TopicPartition: tp, Key: key, Value: value}, &out, "offset")
+	err := c.call(ctx, target, "POST", "/produce", protocol.ProduceRequest{TopicPartition: tp, Key: key, Value: value, Acks: acks}, &out, "offset")
+	if err == nil && acks == protocol.AcksAll && out.Acks != protocol.AcksAll {
+		return 0, fmt.Errorf("%w: broker did not confirm acks=all", broker.ErrProduceUnconfirmed)
+	}
 	return out.Offset, err
 }
 
