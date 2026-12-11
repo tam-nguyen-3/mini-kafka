@@ -20,16 +20,23 @@ type CreateTopicRequest struct {
 	ReplicationFactor int    `json:"replicationFactor"`
 }
 
-// ProduceRequest appends a string key/value to one partition.
+const (
+	AcksLeader = "1"
+	AcksAll    = "all"
+)
+
+// ProduceRequest appends a string key/value to one partition. Omitted acks selects the leader.
 type ProduceRequest struct {
 	broker.TopicPartition
 	Key   string `json:"key"`
 	Value string `json:"value"`
+	Acks  string `json:"acks,omitempty"`
 }
 
-// ProduceResponse reports the broker-assigned offset.
+// ProduceResponse reports the assigned offset and confirms all-acks when requested.
 type ProduceResponse struct {
-	Offset int64 `json:"offset"`
+	Offset int64  `json:"offset"`
+	Acks   string `json:"acks,omitempty"`
 }
 
 // FetchRequest is encoded as query parameters by the HTTP transport.
@@ -79,6 +86,8 @@ const (
 	CodeCanceled                 ErrorCode = "canceled"
 	CodeInternal                 ErrorCode = "internal_error"
 	CodeStorageError             ErrorCode = "storage_error"
+	CodeNotEnoughReplicas        ErrorCode = "not_enough_replicas"
+	CodeProduceUnconfirmed       ErrorCode = "produce_unconfirmed"
 	CodeNotFound                 ErrorCode = "not_found"
 	CodeMethodNotAllowed         ErrorCode = "method_not_allowed"
 	CodeBodyTooLarge             ErrorCode = "body_too_large"
