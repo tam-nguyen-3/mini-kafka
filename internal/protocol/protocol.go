@@ -24,6 +24,10 @@ type BrokerStatusResponse struct {
 	Brokers []controller.BrokerStatus `json:"brokers"`
 }
 
+type GroupSyncRequest = controller.GroupSyncRequest
+type GroupSyncResponse = controller.GroupSyncResponse
+type GroupCommitRequest = controller.GroupCommitRequest
+
 // AssignPartitionRequest identifies storage to create idempotently.
 type AssignPartitionRequest = broker.PartitionMetadata
 
@@ -95,6 +99,11 @@ const (
 	CodeUnknownTopicOrPartition  ErrorCode = "unknown_topic_or_partition"
 	CodeBrokerConflict           ErrorCode = "broker_conflict"
 	CodeStaleBrokerSession       ErrorCode = "stale_broker_session"
+	CodeInvalidGroupRequest      ErrorCode = "invalid_group_request"
+	CodeGroupTopicConflict       ErrorCode = "group_topic_conflict"
+	CodeStaleGroupGeneration     ErrorCode = "stale_group_generation"
+	CodeGroupPartitionNotOwned   ErrorCode = "group_partition_not_owned"
+	CodeGroupOffsetRegression    ErrorCode = "group_offset_regression"
 	CodeTopicAlreadyExists       ErrorCode = "topic_already_exists"
 	CodePendingTopicConflict     ErrorCode = "pending_topic_conflict"
 	CodeNoBrokers                ErrorCode = "no_brokers"
