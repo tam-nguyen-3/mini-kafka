@@ -16,6 +16,7 @@ func main() {
 	var cfg experiment.Config
 	flag.StringVar(&cfg.Binary, "binary", "", "path to a built minikafka executable")
 	flag.StringVar(&cfg.OutputDir, "output-dir", "", "new log directory (default: generated temporary directory)")
+	flag.StringVar(&cfg.Scenario, "scenario", "", "replication to compare acknowledgment policies (default: original six scenarios)")
 	flag.Parse()
 	if cfg.Binary == "" || flag.NArg() != 0 {
 		flag.Usage()
