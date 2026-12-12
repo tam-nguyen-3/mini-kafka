@@ -1,9 +1,11 @@
 package controller
 
 import (
+	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -67,10 +69,29 @@ func (c *Controller) Heartbeat(id broker.BrokerID, session string) error {
 func (c *Controller) BrokerStatuses() []BrokerStatus {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	now := time.Now()
+	return c.brokerStatusesLocked(time.Now())
+}
+
+func (c *Controller) brokerStatusesLocked(now time.Time) []BrokerStatus {
 	statuses := make([]BrokerStatus, 0, len(c.brokers))
 	for _, b := range c.sortedBrokers() {
 		statuses = append(statuses, BrokerStatus{BrokerInfo: b, Online: c.brokers[b.ID].online(now)})
 	}
 	return statuses
+}
+
+// RunHeartbeats reports one broker session until its lifecycle ends.
+func RunHeartbeats(ctx context.Context, send func(context.Context) error, logger *slog.Logger) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		if err := send(ctx); err != nil && ctx.Err() == nil {
+			logger.Warn("broker heartbeat failed", "error", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }

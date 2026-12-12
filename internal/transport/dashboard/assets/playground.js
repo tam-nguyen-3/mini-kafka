@@ -22,7 +22,8 @@ function renderPlaygroundNodes() {
       const card = el('article', undefined, 'playground-node');
       const heading = el('div', undefined, 'playground-node-title');
       const label = el('span');
-      heading.append(el('strong', 'Broker ' + id + (id === leader ? ' · Leader' : ' · Follower')), label);
+      const name = el('strong');
+      heading.append(name, label);
       const observation = el('p', undefined, 'caption');
       const actions = el('div', undefined, 'button-row');
       const brokerButton = el('button');
@@ -31,27 +32,25 @@ function renderPlaygroundNodes() {
         player.status.fault?.kind === 'broker' && player.status.fault.target === id ? 'restart' : 'stop', id
       ));
       actions.append(brokerButton);
-      let linkButton;
-      if (id !== leader) {
-        linkButton = el('button');
-        linkButton.type = 'button';
-        linkButton.addEventListener('click', () => changePlayground(
-          player.status.fault?.kind === 'link' && player.status.fault.target === id ? 'heal' : 'cut', id
-        ));
-        actions.append(linkButton);
-      }
+      const linkButton = el('button');
+      linkButton.type = 'button';
+      linkButton.addEventListener('click', () => changePlayground(
+        player.status.fault?.kind === 'link' && player.status.fault.target === id ? 'heal' : 'cut', id
+      ));
+      actions.append(linkButton);
       card.append(heading, observation, actions);
       $('playground-nodes').append(card);
-      player.nodes.set(id, {card, label, observation, brokerButton, linkButton});
+      player.nodes.set(id, {card, name, label, observation, brokerButton, linkButton});
     }
     const node = player.nodes.get(id);
     const stopped = fault?.kind === 'broker' && fault.target === id;
     const cut = fault?.kind === 'link' && fault.target === id;
-    const unavailable = player.busy || !player.connected || !active;
+    const unavailable = player.busy || !player.connected;
     const observed = state.cluster?.brokers.find(b => b.id === id);
     const partition = observed?.partitions?.find(p => p.topic === player.status.topic.topic);
     node.card.classList.toggle('offline', stopped);
     node.card.classList.toggle('isolated', cut);
+    node.name.textContent = 'Broker ' + id + (id === leader ? ' · Leader' : ' · Follower');
     node.label.textContent = stopped ? 'Offline' : cut ? 'Link cut' : observed?.error ? 'Awaiting observation' : 'Online';
     node.observation.textContent = partition
       ? 'Log end ' + partition.leo + ' · ' + (observed.error || stopped ? 'last seen ' : 'at ') +
@@ -60,11 +59,10 @@ function renderPlaygroundNodes() {
     node.brokerButton.textContent = stopped ? 'Restart broker' : 'Stop broker';
     node.brokerButton.setAttribute('aria-label', (stopped ? 'Restart broker ' : 'Stop broker ') + id);
     node.brokerButton.disabled = unavailable || Boolean(fault && !stopped);
-    if (node.linkButton) {
-      node.linkButton.textContent = cut ? 'Heal link' : 'Cut link';
-      node.linkButton.setAttribute('aria-label', (cut ? 'Heal link to broker ' : 'Cut link to broker ') + id);
-      node.linkButton.disabled = unavailable || Boolean(fault && !cut);
-    }
+    node.linkButton.hidden = id === leader && !cut;
+    node.linkButton.textContent = cut ? 'Heal link' : 'Cut link';
+    node.linkButton.setAttribute('aria-label', (cut ? 'Heal link to broker ' : 'Cut link to broker ') + id);
+    node.linkButton.disabled = unavailable || !active || Boolean(fault && !cut);
   }
 }
 
@@ -74,7 +72,7 @@ function renderPlaygroundControls() {
   $('playground-traffic').disabled = player.busy || !player.connected;
   $('playground-fault').textContent = fault
     ? (fault.kind === 'link' ? 'Link cut to Broker ' : 'Broker stopped · ') + fault.target
-    : active ? 'No active fault' : 'Start traffic to apply a fault.';
+    : 'No active fault';
   $('playground-operations').textContent = [
     sendError && 'Latest send failed. ' + sendError,
     consumeError && 'Latest poll failed. ' + consumeError
@@ -133,7 +131,7 @@ function renderPlaygroundTimeline() {
   $('stage-outcomes').textContent = formatCount(selected.acknowledged) + ' acknowledged · ' +
     formatCount(selected.rejected) + ' rejected · ' + formatCount(selected.unknown) + ' unknown';
   const lastSeen = selected.logged === null ? 'Awaiting leader measurement' :
-    'Last seen ' + formatWallTime(new Date(selected.leaderSeen));
+    'Broker ' + selected.observedLeader + ' · last seen ' + formatWallTime(new Date(selected.leaderSeen));
   $('stage-logged-note').textContent = selected.leaderAvailable ? 'Leader log' : lastSeen;
   $('stage-committed-note').textContent = selected.leaderAvailable ? 'Visible to the consumer' : lastSeen;
   $('backlog-waiting').textContent = valueOf(selected.waiting);
@@ -342,6 +340,7 @@ async function bootDashboard() {
 
   document.documentElement.classList.add('is-playground');
   $('cluster-mode').textContent = 'DEDICATED LOCAL CLUSTER';
+  $('playground-nav').hidden = false;
   $('page-title').textContent = 'mini-kafka playground';
   $('page-intro').textContent = 'Apply a fault during live traffic and follow the backlog through recovery.';
   $('playground-partition').textContent = initial.topic.topic + ' / Partition ' + initial.topic.partition;

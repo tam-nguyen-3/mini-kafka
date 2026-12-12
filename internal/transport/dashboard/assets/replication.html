@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Replication · mini-kafka</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/replication.css">
+  <script src="/api.js" defer></script>
+  <script src="/replication.js" defer></script>
+</head>
+<body class="replication">
+<header class="masthead">
+  <a class="brand" href="/"><span class="mark" aria-hidden="true">≋</span>mini-kafka <span class="edition">LEARNING WORKBENCH</span></a>
+  <nav class="dashboard-nav" aria-label="Playground views">
+    <a href="/">Playground</a>
+    <a href="/replication" aria-current="page">Replication</a>
+  </nav>
+  <span class="local">DEDICATED LOCAL CLUSTER</span>
+</header>
+<main>
+  <header class="replication-intro">
+    <div>
+      <p class="replication-context" id="replication-context">Waiting for cluster</p>
+      <h1>Replication</h1>
+      <p>Inspect the replicas and watch the controller elect a new leader.</p>
+    </div>
+    <button type="button" id="replication-traffic" class="replication-traffic" disabled>Start traffic</button>
+  </header>
+  <p id="replication-message" class="message" role="status" hidden></p>
+  <section aria-labelledby="replication-brokers-title" class="replication-brokers">
+    <div class="replication-section-head">
+      <h2 id="replication-brokers-title">Brokers</h2>
+      <span id="replication-fault" class="replication-context"></span>
+    </div>
+    <div id="replication-brokers" class="replication-broker-grid"></div>
+  </section>
+  <div class="replication-grid">
+    <section class="panel replication-timeline" aria-labelledby="replication-timeline-title">
+      <div class="replication-section-head">
+        <h2 id="replication-timeline-title">Failover timeline</h2>
+        <span class="replication-chip" id="replication-feed">Connecting</span>
+      </div>
+      <p id="replication-empty" class="caption">Stop the leader to watch the controller detect the outage and elect a replacement.</p>
+      <ol id="replication-events" class="replication-events" aria-label="Most recent cluster events first"></ol>
+    </section>
+    <div class="replication-inspectors">
+      <section class="panel" aria-labelledby="replication-controller-title">
+        <div class="replication-section-head">
+          <h2 id="replication-controller-title">Controller</h2>
+          <span class="replication-chip" id="controller-reachability">Connecting</span>
+        </div>
+        <dl class="replication-metrics">
+          <div><dt>Leader</dt><dd id="replication-leader">—</dd></div>
+          <div><dt>Epoch</dt><dd id="replication-epoch">—</dd></div>
+          <div><dt>Partition</dt><dd id="replication-availability">—</dd></div>
+        </dl>
+        <ul class="replication-heartbeats" id="replication-heartbeats" aria-label="Controller's view of broker liveness"></ul>
+      </section>
+      <section class="panel" aria-labelledby="replication-follower-title">
+        <div class="replication-section-head">
+          <h2 id="replication-follower-title">Follower inspector</h2>
+          <span class="replication-chip" id="follower-inspected">Select a follower</span>
+        </div>
+        <dl class="replication-metrics">
+          <div><dt>Log-end offset</dt><dd id="replication-leo">—</dd></div>
+          <div><dt>Lag (records)</dt><dd id="replication-lag">—</dd></div>
+          <div><dt>In-sync replica</dt><dd id="replication-isr">—</dd></div>
+        </dl>
+        <p class="caption" id="replication-observation"></p>
+      </section>
+    </div>
+  </div>
+</main>
+</body>
+</html>

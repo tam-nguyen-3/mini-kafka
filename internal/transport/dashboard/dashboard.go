@@ -179,7 +179,25 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !strings.HasPrefix(r.URL.Path, "/api/") {
-		if r.Method != "GET" || (r.URL.Path != "/" && r.URL.Path != "/app.js" && r.URL.Path != "/playground.js" && r.URL.Path != "/style.css") {
+		path := r.URL.Path
+		if s.playground != nil && path == "/replication" && r.Method == "GET" {
+			page, _ := assets.ReadFile("assets/replication.html")
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write(page)
+			return
+		}
+		switch path {
+		case "/", "/api.js", "/app.js", "/playground.js", "/style.css":
+		case "/replication.js", "/replication.css":
+			if s.playground == nil {
+				http.NotFound(w, r)
+				return
+			}
+		default:
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != "GET" {
 			http.NotFound(w, r)
 			return
 		}
@@ -194,6 +212,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
 		case "GET /api/playground":
 			s.playground.status(w, r)
+			return
+		case "GET /api/replication":
+			s.playground.replicationSnapshot(w)
 			return
 		case "POST /api/playground":
 			s.playground.command(w, r)

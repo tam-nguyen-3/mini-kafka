@@ -1,0 +1,75 @@
+.replication main { max-width: 1330px; }
+.replication-intro, .replication-section-head, .replication-card-top, .replication-card-actions {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+.replication-intro { margin-bottom: 24px; }
+.replication-intro h1 { margin: 3px 0 5px; font-size: clamp(34px, 5vw, 50px); letter-spacing: -.045em; }
+.replication-intro p:last-child { margin: 0; color: var(--muted); }
+.replication-context { color: var(--muted); font: 12px var(--mono); margin: 0; }
+.replication-traffic { color: #fff; background: var(--blue); border-color: var(--blue); }
+.replication-traffic:hover:not(:disabled) { color: var(--blue); }
+.replication-section-head { margin-bottom: 12px; }
+.replication-brokers { margin-bottom: 20px; }
+.replication-broker-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.replication-broker {
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
+  padding: 14px 16px; min-width: 0;
+}
+.replication-broker[data-selected="true"] { border-color: var(--blue); box-shadow: 0 0 0 1px var(--blue); }
+.replication-broker[data-leader="true"] { border-top: 3px solid var(--blue); padding-top: 12px; }
+.replication-card-top h3 { font-size: 17px; margin: 0; }
+.replication-card-top { flex-wrap: wrap; }
+.replication-card-actions { justify-content: flex-start; flex-wrap: wrap; }
+.replication-card-actions button { min-height: 36px; padding: 6px 10px; font-size: 12px; }
+.replication-card-actions button[aria-pressed="true"] { background: var(--blue-soft); color: var(--blue); }
+.replication-stop:enabled { color: var(--red); }
+.replication-chip {
+  display: inline-block; width: fit-content; padding: 3px 8px; border-radius: 4px;
+  font-size: 11px; font-weight: 600; white-space: nowrap; color: var(--muted); background: var(--bg);
+}
+.replication-chip[data-tone="up"] { color: var(--green); background: #e6f5ec; }
+.replication-chip[data-tone="down"] { color: var(--red); background: #fcebef; }
+.replication-chip[data-tone="leader"] { color: var(--blue); background: var(--blue-soft); }
+.replication-grid { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+.replication .panel { padding: 18px 19px; }
+.replication-inspectors { display: grid; gap: 12px; min-width: 0; }
+.replication-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin: 0; }
+.replication-metrics > div { background: var(--bg); padding: 8px 10px; border-radius: 5px; }
+.replication-metrics dt { color: var(--muted); font-size: 11px; }
+.replication-metrics dd { margin: 4px 0 0; font: 600 clamp(12px, 1.6vw, 16px) var(--mono); overflow-wrap: anywhere; }
+.replication-heartbeats { padding: 0; margin: 10px 0 0; display: flex; flex-wrap: wrap; gap: 6px; list-style: none; }
+.replication-heartbeats .replication-chip { font-weight: 500; }
+.replication-events { list-style: none; padding: 0; margin: 6px 0 0; }
+.replication-events li {
+  display: grid; position: relative; grid-template-columns: minmax(62px, auto) minmax(0, 1fr);
+  gap: 18px; padding: 0 0 8px 15px; color: var(--muted);
+}
+.replication-events li:not(:last-child)::after {
+  content: ""; position: absolute; left: 3px; top: 18px; bottom: -18px; width: 1px; background: var(--line);
+}
+.replication-events li::before {
+  content: ""; position: absolute; left: 0; top: 14px; width: 7px; height: 7px;
+  border-radius: 50%; background: var(--muted); z-index: 1;
+}
+.replication-events li[data-kind="elected"]::before { background: var(--blue); }
+.replication-events li[data-kind="offline"]::before { background: var(--red); }
+.replication-events time { padding-top: 11px; font: 11px var(--mono); white-space: nowrap; }
+.replication-events button {
+  text-align: left; white-space: normal; padding: 6px 9px; min-height: 36px;
+  overflow-wrap: anywhere;
+}
+.replication-events button[aria-pressed="true"] { border-color: var(--blue); background: var(--blue-soft); }
+.replication-events small { grid-column: 2; display: block; margin: -12px 0 3px 9px; }
+#replication-message { border-left: 3px solid var(--red); background: #fcebef; padding: 7px 10px; }
+@media (max-width: 860px) {
+  .replication-grid { grid-template-columns: minmax(0, 1fr); }
+  .replication-inspectors { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 630px) {
+  .replication-broker-grid, .replication-inspectors { grid-template-columns: minmax(0, 1fr); }
+  .replication-intro { align-items: start; }
+  .replication-intro > button { margin-top: 12px; }
+}

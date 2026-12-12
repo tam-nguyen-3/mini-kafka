@@ -18,7 +18,6 @@ import (
 	"github.com/tam-nguyen-3/mini-kafka/internal/broker"
 	"github.com/tam-nguyen-3/mini-kafka/internal/client"
 	"github.com/tam-nguyen-3/mini-kafka/internal/controller"
-	"github.com/tam-nguyen-3/mini-kafka/internal/protocol"
 	"github.com/tam-nguyen-3/mini-kafka/internal/transport"
 )
 
@@ -27,6 +26,7 @@ const (
 	playgroundBrokers  = 3
 	playgroundInterval = 200 * time.Millisecond
 	playgroundHistory  = 3000 // about ten minutes of regular samples
+	playgroundStopped  = "broker is stopped"
 )
 
 type localController struct{ *controller.Controller }
@@ -36,6 +36,13 @@ func (c localController) Metadata(ctx context.Context) (broker.ClusterMetadata, 
 		return broker.ClusterMetadata{}, err
 	}
 	return c.Controller.Metadata(), nil
+}
+
+func (c localController) SyncLeadership(ctx context.Context, req broker.LeadershipRequest) (broker.LeadershipState, error) {
+	if err := ctx.Err(); err != nil {
+		return broker.LeadershipState{}, err
+	}
+	return c.Controller.SyncLeadership(req)
 }
 
 // The listener preserves the advertised address across broker restarts. Only
@@ -59,11 +66,7 @@ func (n *playgroundNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	n.mu.RLock()
 	defer n.mu.RUnlock()
-	if n.handler == nil {
-		respond(w, http.StatusServiceUnavailable, protocol.ErrorResponse{Code: protocol.CodeUnavailable, Message: "broker is stopped"})
-		return
-	}
-	if n.cutFollower != "" && r.URL.Path == "/replica-fetch" && r.URL.Query().Get("followerId") == n.cutFollower {
+	if n.handler == nil || (n.cutFollower != "" && r.URL.Path == "/replica-fetch" && r.URL.Query().Get("followerId") == n.cutFollower) {
 		// net/http closes the connection without sending a broker response.
 		panic(http.ErrAbortHandler)
 	}
@@ -73,6 +76,7 @@ func (n *playgroundNode) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 type playgroundFault struct {
 	Kind   string          `json:"kind"`
 	Target broker.BrokerID `json:"target"`
+	Source broker.BrokerID `json:"-"` // the leader whose replication path was cut
 }
 
 type playgroundCommand struct {
@@ -93,6 +97,7 @@ type playgroundSample struct {
 	Waiting         *int64           `json:"waiting"`
 	Ready           *int64           `json:"ready"`
 	LeaderSeen      time.Time        `json:"leaderSeen"`
+	ObservedLeader  broker.BrokerID  `json:"observedLeader"`
 	LeaderAvailable bool             `json:"leaderAvailable"`
 	Event           string           `json:"event,omitempty"`
 	Fault           *playgroundFault `json:"fault"`
@@ -109,8 +114,6 @@ type playground struct {
 	brokers    *transport.HTTPBrokerClient
 	nodes      map[broker.BrokerID]*playgroundNode
 	tp         broker.TopicPartition
-	leader     broker.BrokerInfo
-	replicas   []broker.BrokerID
 	producer   *client.Producer
 	consumer   *client.Consumer
 
@@ -124,9 +127,12 @@ type playground struct {
 	sendError                                           string
 	consumeError                                        string
 	lastLeader                                          broker.PartitionState
+	observedLeader                                      broker.BrokerID
 	leaderSeen                                          time.Time
 	sequence                                            uint64
 	samples                                             []playgroundSample
+	replication                                         replicationStatus
+	nextEvent                                           uint64
 }
 
 // NewPlayground creates a dedicated cluster behind the regular dashboard.
@@ -140,6 +146,7 @@ func NewPlayground(parent context.Context, timeout time.Duration) (*Server, erro
 	if err != nil {
 		return nil, err
 	}
+	ctl.LeaderElection = true
 	dir, err := os.MkdirTemp("", "minikafka-playground-")
 	if err != nil {
 		return nil, err
@@ -166,23 +173,12 @@ func NewPlayground(parent context.Context, timeout time.Duration) (*Server, erro
 		n.server = &http.Server{Handler: n, ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 5 * time.Second, IdleTimeout: 10 * time.Second}
 		p.nodes[id] = n
 		p.worker.Go(func() { _ = n.server.Serve(listener) })
-		if err := ctl.RegisterBroker(id, n.addr); err != nil {
-			return nil, err
-		}
 		if err := p.startNode(n); err != nil {
 			return nil, err
 		}
 	}
 	if err := ctl.CreateTopic(ctx, p.tp.Topic, 1, playgroundBrokers); err != nil {
 		return nil, err
-	}
-	meta := ctl.Metadata()
-	p.replicas = meta.Partitions[0].Replicas
-	for _, b := range meta.Brokers {
-		if b.ID == meta.Partitions[0].Leader {
-			p.leader = b
-			break
-		}
 	}
 	p.producer, err = client.NewProducer(p.controller, bc)
 	if err != nil {
@@ -200,6 +196,7 @@ func NewPlayground(parent context.Context, timeout time.Duration) (*Server, erro
 		return nil, err
 	}
 	ui.playground = p
+	p.observeReplication()
 	p.sample("")
 	p.worker.Go(p.run)
 	ready = true
@@ -214,6 +211,11 @@ func (p *playground) startNode(n *playgroundNode) error {
 	if err := b.RestoreMetadata(p.controller.Controller.Metadata()); err != nil {
 		return errors.Join(err, b.Close())
 	}
+	session, err := p.controller.RegisterBrokerSession(n.id, n.addr)
+	if err != nil {
+		return errors.Join(err, b.Close())
+	}
+	b.ConfigureLeadership(p.controller, session)
 	ctx, cancel := context.WithCancel(p.ctx)
 	done := make(chan struct{})
 	n.mu.Lock()
@@ -221,7 +223,19 @@ func (p *playground) startNode(n *playgroundNode) error {
 	n.mu.Unlock()
 	go func() {
 		defer close(done)
-		b.RunReplication(ctx, p.controller, p.brokers, slog.New(slog.DiscardHandler))
+		logger := slog.New(slog.DiscardHandler)
+		var workers sync.WaitGroup
+		workers.Go(func() { b.RunLeadership(ctx, p.brokers, logger) })
+		workers.Go(func() { b.RunCheckpoints(ctx, logger) })
+		workers.Go(func() {
+			controller.RunHeartbeats(ctx, func(ctx context.Context) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				return p.controller.Heartbeat(n.id, session)
+			}, logger)
+		})
+		workers.Wait()
 	}()
 	return nil
 }
@@ -263,12 +277,15 @@ func (p *playground) run() {
 			return
 		case <-ticker.C:
 			p.mu.Lock()
-			if p.active && !p.closed && p.ctx.Err() == nil {
+			if !p.closed && p.ctx.Err() == nil {
 				ticks++
-				if ticks%3 == 0 {
+				if p.active && ticks%3 == 0 {
 					p.poll()
 				}
-				p.sample("")
+				p.observeReplication()
+				if p.active {
+					p.sample("")
+				}
 				if p.producing {
 					for range 2 {
 						p.send()
@@ -287,7 +304,7 @@ func (p *playground) send() {
 	case err == nil:
 		p.acknowledged++
 		p.sendError = ""
-	case p.fault != nil && p.fault.Kind == "broker" && p.fault.Target == p.leader.ID:
+	case errors.Is(err, broker.ErrNotLeader):
 		p.rejected++
 		p.sendError = err.Error()
 	default:
@@ -309,31 +326,24 @@ func (p *playground) poll() {
 }
 
 // The producer, consumer and sampler are serialized by p.mu. LEO and HW
-// come from the same broker observation. A restarted leader may temporarily
-// expose a watermark below the retained consumer position.
+// come from the same observation of the currently serving leader.
 func (p *playground) sample(event string) {
-	available := false
-	states, err := p.brokers.State(p.ctx, p.leader)
-	if err == nil {
-		for _, state := range states {
-			if state.TopicPartition == p.tp && state.HighWatermark != nil {
-				p.lastLeader, p.leaderSeen = state, time.Now()
-				available = true
-				break
-			}
-		}
+	leader := p.replication.servingLeader()
+	if leader != nil {
+		p.lastLeader, p.leaderSeen = *leader.Log, leader.ObservedAt
+		p.observedLeader = leader.ID
 	}
 	p.sequence++
 	s := playgroundSample{
 		Sequence: p.sequence, Elapsed: time.Since(p.start).Milliseconds(),
 		Produced: p.produced, Acknowledged: p.acknowledged, Rejected: p.rejected, Unknown: p.unknown,
 		Committed: p.lastLeader.HighWatermark, Consumed: p.consumed,
-		LeaderSeen: p.leaderSeen, LeaderAvailable: available, Event: event, Fault: p.fault,
+		LeaderSeen: p.leaderSeen, ObservedLeader: p.observedLeader, LeaderAvailable: leader != nil, Event: event, Fault: p.fault,
 	}
 	if !p.leaderSeen.IsZero() {
 		s.Logged = new(p.lastLeader.LogEndOffset)
 	}
-	if available {
+	if leader != nil {
 		s.Waiting = new(*s.Logged - *s.Committed)
 		if p.consumed <= *s.Committed {
 			s.Ready = new(*s.Committed - p.consumed)
@@ -383,27 +393,36 @@ func (p *playground) command(w http.ResponseWriter, r *http.Request) {
 			event = "Producer paused"
 		}
 	case "cut", "stop":
-		if !p.active || p.fault != nil {
-			fail(w, http.StatusConflict, fmt.Errorf("start traffic and clear any active fault before applying another"))
+		if p.fault != nil {
+			fail(w, http.StatusConflict, fmt.Errorf("clear the active fault before applying another"))
 			return
 		}
+		if cmd.Action == "cut" && !p.active {
+			fail(w, http.StatusConflict, fmt.Errorf("start traffic before cutting a replication link"))
+			return
+		}
+		p.observeReplication()
+		placement := p.replication.Placement
 		node := p.nodes[cmd.Target]
-		if node == nil || cmd.Action == "cut" && (cmd.Target == p.leader.ID || !slices.Contains(p.replicas, cmd.Target)) {
+		if node == nil || cmd.Action == "cut" && (cmd.Target == placement.Leader || !slices.Contains(placement.Replicas, cmd.Target)) {
 			fail(w, http.StatusBadRequest, fmt.Errorf("invalid fault target"))
 			return
 		}
 		p.recovering = false
 		if cmd.Action == "cut" {
-			leader := p.nodes[p.leader.ID]
+			leader := p.nodes[placement.Leader]
 			leader.mu.Lock()
 			leader.cutFollower = strconv.Itoa(int(cmd.Target))
 			leader.mu.Unlock()
-			p.fault = &playgroundFault{"link", cmd.Target}
+			p.fault = &playgroundFault{Kind: "link", Target: cmd.Target, Source: leader.id}
 			event = fmt.Sprintf("Link cut · Broker %d", cmd.Target)
 		} else {
-			p.fault = &playgroundFault{"broker", cmd.Target}
+			p.fault = &playgroundFault{Kind: "broker", Target: cmd.Target}
 			event = fmt.Sprintf("Broker %d stopped", cmd.Target)
-			if err := node.stop(); err != nil {
+			err := node.stop()
+			p.addReplicationEvent("stopped", cmd.Target, 0, placement.Epoch, time.Now())
+			if err != nil {
+				p.observeReplication()
 				p.sample(event)
 				fail(w, http.StatusInternalServerError, err)
 				return
@@ -417,7 +436,7 @@ func (p *playground) command(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if cmd.Action == "heal" {
-			leader := p.nodes[p.leader.ID]
+			leader := p.nodes[p.fault.Source]
 			leader.mu.Lock()
 			leader.cutFollower = ""
 			leader.mu.Unlock()
@@ -428,6 +447,7 @@ func (p *playground) command(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			event = fmt.Sprintf("Broker %d restarted", cmd.Target)
+			p.addReplicationEvent("restarted", cmd.Target, 0, p.replication.Placement.Epoch, time.Now())
 		}
 		p.fault = nil
 		p.recovering = true
@@ -436,6 +456,7 @@ func (p *playground) command(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if event != "" {
+		p.observeReplication()
 		p.sample(event)
 	}
 	respond(w, http.StatusOK, struct{}{})
@@ -463,7 +484,7 @@ func (p *playground) status(w http.ResponseWriter, r *http.Request) {
 	p.mu.Lock()
 	i := sort.Search(len(p.samples), func(i int) bool { return p.samples[i].Sequence > after })
 	status := playgroundStatus{
-		ID: p.id, Topic: p.tp, Leader: p.leader.ID, Replicas: p.replicas,
+		ID: p.id, Topic: p.tp, Leader: p.replication.Placement.Leader, Replicas: p.replication.Placement.Replicas,
 		Active: p.active, Producing: p.producing, Fault: p.fault,
 		SendError: p.sendError, ConsumeError: p.consumeError,
 		FirstSequence: p.samples[0].Sequence, Samples: slices.Clone(p.samples[i:]),

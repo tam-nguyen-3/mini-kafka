@@ -84,3 +84,18 @@
   .playground-counts > div:nth-child(n+3) { border-top: 1px solid var(--line); }
   .playground-header { align-items: start; }
 }
+
+.dashboard-nav { display: flex; align-items: center; gap: 4px; }
+.dashboard-nav a {
+  border-radius: 6px;
+  padding: 7px 10px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: none;
+}
+.dashboard-nav a:hover, .dashboard-nav a[aria-current="page"] { color: var(--blue); background: var(--blue-soft); }
+@media (max-width: 620px) {
+  .masthead:has(.dashboard-nav:not([hidden])) .local { display: none; }
+  .dashboard-nav a { padding-inline: 7px; }
+}

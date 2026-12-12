@@ -302,6 +302,8 @@ type PartitionState struct {
 	LogEndOffset  int64      `json:"logEndOffset"`
 	HighWatermark *int64     `json:"highWatermark,omitempty"` // present on the leader
 	ISR           []BrokerID `json:"isr,omitempty"`           // present on the leader
+	Epoch         uint64     `json:"leaderEpoch,omitempty"`
+	Serving       bool       `json:"serving,omitempty"` // managed leader has a valid lease
 }
 
 // State returns a fresh slice of hosted partitions, sorted by topic and then
@@ -314,7 +316,11 @@ func (b *Broker) State() []PartitionState {
 	for tp, p := range b.partitions {
 		p.progressMu.RLock()
 		local := PartitionState{TopicPartition: tp, LogEndOffset: p.Log.NextOffset()}
+		if p.metadata != nil {
+			local.Epoch = p.metadata.Epoch
+		}
 		if p.metadata != nil && p.metadata.Leader == b.ID {
+			local.Serving = local.Epoch != 0 && p.canServe(time.Now())
 			local.HighWatermark = new(p.highWatermark)
 			local.ISR = append(local.ISR, b.ID)
 			for _, id := range p.metadata.Replicas[1:] {

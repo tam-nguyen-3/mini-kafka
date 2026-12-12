@@ -208,7 +208,19 @@ func (c *Controller) sortedBrokers() []broker.BrokerInfo {
 // partition number. Pending partitions are hidden, even if stored on brokers.
 func (c *Controller) Metadata() broker.ClusterMetadata {
 	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.metadataLocked(time.Now())
+}
+
+// Observe reads placement and heartbeat status at the same controller instant.
+func (c *Controller) Observe() (broker.ClusterMetadata, []BrokerStatus) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	now := time.Now()
+	return c.metadataLocked(now), c.brokerStatusesLocked(now)
+}
+
+func (c *Controller) metadataLocked(now time.Time) broker.ClusterMetadata {
 	metadata := broker.ClusterMetadata{Brokers: c.sortedBrokers(), Partitions: make([]broker.PartitionMetadata, 0)}
 	for _, partitions := range c.published {
 		for _, p := range partitions {
@@ -219,7 +231,6 @@ func (c *Controller) Metadata() broker.ClusterMetadata {
 			metadata.Partitions = append(metadata.Partitions, p)
 		}
 	}
-	c.mu.RUnlock()
 	sort.Slice(metadata.Partitions, func(i, j int) bool {
 		a, b := metadata.Partitions[i], metadata.Partitions[j]
 		if a.Topic != b.Topic {
