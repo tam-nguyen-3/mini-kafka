@@ -78,6 +78,9 @@ func TestUsage(t *testing.T) {
 		{[]string{"topic", "create", "x", "--partitions", "1", "--replication-factor", "0"}, 2},
 		{[]string{"produce-bulk", "x", "--keys", "0"}, 2}, {[]string{"consume", "x", "--partition", "-1"}, 2},
 		{[]string{"consume", "x", "--from", "-1"}, 2}, {[]string{"consume", "x", "--poll-interval", "0s"}, 2},
+		{[]string{"consume", "x", "--group", "g"}, 2}, {[]string{"consume", "x", "--follow", "--group="}, 2},
+		{[]string{"consume", "x", "--follow", "--group", "g", "--from", "0"}, 2},
+		{[]string{"consume", "x", "--follow", "--group", "g", "--partition", "0"}, 2},
 		{[]string{"describe", "--timeout", "0s"}, 2}, {[]string{"dump"}, 2},
 		{[]string{"broker", "--listen", ":9091", "--advertise", "localhost:9091"}, 2},
 		{[]string{"broker", "--id", "0", "--listen", ":9091", "--advertise", ":9091"}, 2},
@@ -500,6 +503,36 @@ func (brokenWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
 func TestOutputFailure(t *testing.T) {
 	if code := run(context.Background(), []string{"--help"}, strings.NewReader(""), brokenWriter{}, io.Discard); code != 1 {
 		t.Fatal(code)
+	}
+}
+
+type failRecordWriter struct {
+	attempted bool
+}
+
+func (w *failRecordWriter) Write(p []byte) (int, error) {
+	if len(p) > 0 && p[0] == '"' {
+		w.attempted = true
+		return 0, io.ErrClosedPipe
+	}
+	return len(p), nil
+}
+
+func TestGroupConsumeDoesNotCommitFailedOutput(t *testing.T) {
+	c := newCluster(t)
+	invoke(t, c.args("topic", "create", "group-output", "--partitions", "1"), "", 0)
+	invoke(t, c.args("produce", "group-output", "--value", "pending"), "", 0)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	out := &failRecordWriter{}
+	args := c.args("consume", "group-output", "--follow", "--group", "workers")
+	if code := run(ctx, args, strings.NewReader(""), out, io.Discard); code != 1 || !out.attempted {
+		t.Fatalf("consume exit=%d, record write attempted=%t", code, out.attempted)
+	}
+	// Sort before the CLI's random Base32 member ID to inspect the only partition.
+	state, err := c.mc.SyncGroup(ctx, protocol.GroupSyncRequest{Group: "workers", Topic: "group-output", Member: "!"})
+	if err != nil || len(state.Partitions) != 1 || state.Partitions[0].NextOffset != 0 {
+		t.Fatalf("group offset after failed output: %+v, %v", state, err)
 	}
 }
 

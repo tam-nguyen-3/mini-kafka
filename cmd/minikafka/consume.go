@@ -161,15 +161,20 @@ func consume(ctx context.Context, topic string, o options, mc *transport.HTTPCon
 			if err = consumer.Assign(ctx, active...); err != nil {
 				return err
 			}
-		} else {
-			timer := time.NewTimer(o.interval)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return ctx.Err()
-			case <-timer.C:
-			}
+		} else if err := waitForPoll(ctx, o.interval); err != nil {
+			return err
 		}
 	}
 	return errors.Join(append(failures, out.err)...)
+}
+
+func waitForPoll(ctx context.Context, interval time.Duration) error {
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }

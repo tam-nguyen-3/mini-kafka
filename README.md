@@ -2,7 +2,7 @@
 
 A from-scratch Go project for learning distributed messaging. Mini-Kafka splits topics into ordered partitions stored by independent broker processes. A controller manages partition ownership; producers and consumers communicate directly with the owning brokers over HTTP/JSON.
 
-**Current status:** distribution, partition ordering, disk persistence, and pull-based partition replication are implemented, with CLI inspection and repeatable failure experiments. Brokers persist records by default and recover their local partitions at startup. Partition leader election is available as a controller option. Consumer groups are planned. This project uses its own protocol and is not compatible with Apache Kafka clients.
+**Current status:** distribution, partition ordering, disk persistence, and pull-based partition replication are implemented, with CLI inspection and repeatable failure experiments. Brokers persist records by default and recover their local partitions at startup. Partition leader election is available as a controller option. The controller supports consumer groups with in-memory offsets. This project uses its own protocol and is not compatible with Apache Kafka clients.
 
 ## Requirements
 
@@ -110,9 +110,29 @@ To watch new records as they arrive:
 /tmp/minikafka consume orders --follow --from 0 --controller 127.0.0.1:9090
 ```
 
-Produce another record from a separate client terminal. Stop the consumer and each server with Ctrl-C. Restarting a persistent broker with the same ID, data directory, and advertised address restores its local partitions and records. The controller's metadata and consumer positions remain in memory; see the restart procedure below.
+Produce another record from a separate client terminal. Stop the consumer and each server with Ctrl-C. Restarting a persistent broker with the same ID, data directory, and advertised address restores its local partitions and records. See the restart procedure below for the controller's in-memory state.
 
 Commands accept `--help`; network requests accept a positive `--timeout` (normally `5s`). One-shot consumption reads to each partition's independently captured startup HW; it is not an atomic cluster-wide snapshot. A partial failure can print healthy records and still exit nonzero.
+
+## Consumer groups
+
+With the controller and a broker running, create a topic with one partition:
+
+```sh
+/tmp/minikafka topic create group-demo --partitions 1
+```
+
+Run this command in two terminals. Both consumers join `workers` on `group-demo`:
+
+```sh
+/tmp/minikafka consume group-demo --follow --group workers
+```
+
+Produce a record with `/tmp/minikafka produce group-demo --value first`. One terminal prints the record. Stop that consumer, allow 15 seconds for its membership to expire, then run `/tmp/minikafka produce group-demo --value second`. The remaining consumer takes the partition and continues from the group's committed offset.
+
+Each group subscribes to one topic. The controller assigns partitions round-robin across live members. Members call `POST /groups/sync` to renew their membership and obtain assignments and offsets. The CLI calls `POST /groups/commit` after successfully writing each record. The commit stores the next offset and requires the current generation and partition owner. If the consumer stops after printing a record but before the commit, that record can be printed again. New groups start at offset zero. Group mode requires `--follow` and selects partitions and offsets itself.
+
+The controller retains offsets while a group has no members. Restarting the controller clears them along with group membership and topic metadata.
 
 ## Consumer visibility and the high watermark
 
@@ -175,7 +195,7 @@ Persistent brokers write changed leader high watermarks to `hw.checkpoint` in th
 
 If a broker alone restarts while its controller stays running, restart it with the same ID, data directory, and advertised address. After registration, the broker refreshes its cached placements from the controller before reporting ready. Recovered logs accept writes only after confirmation of local leadership. For example, stop broker 1 above and rerun its original command; `dump --broker 1` should show the saved records and new appends continue at the previous LEO.
 
-For fixed-leader topics, if the controller also restarts, restart brokers with the same IDs to register fresh heartbeat sessions. Recreate the topics with their original partition counts and replication factors after all brokers are online. Stop all brokers holding old assignments before rebuilding the controller with different placement. Upgrade the controller and brokers together to use heartbeat sessions. Consumer positions must be supplied again using `--from`.
+For fixed-leader topics, if the controller also restarts, restart brokers with the same IDs to register fresh heartbeat sessions. Recreate the topics with their original partition counts and replication factors after all brokers are online. Stop all brokers holding old assignments before rebuilding the controller with different placement. Upgrade the controller and brokers together to use heartbeat sessions. For standalone consumption, supply a position with `--from`. Consumer groups start from offset zero after a controller restart.
 
 ## Broker heartbeats
 
@@ -213,7 +233,7 @@ Each broker owns a private append-only log for each assigned partition, backed b
 | Location | Responsibility |
 | --- | --- |
 | [internal/broker](internal/broker) | Records, append-only logs, partition identity, ownership checks, and state snapshots |
-| [internal/controller](internal/controller) | Broker registration, topic creation, partition placement, and metadata |
+| [internal/controller](internal/controller) | Broker registration, topic creation, partition placement, metadata, and group coordination |
 | [internal/client](internal/client) | Key partitioning, producer routing, consumer positions, and polling |
 | [internal/protocol](internal/protocol) | Shared JSON request/response types and error codes |
 | [internal/transport](internal/transport) | HTTP servers/clients, fault proxies, and the experimental browser dashboard |
@@ -248,7 +268,7 @@ The shell script launches the memory-mode experiments; Go code injects network f
 
 An assigned follower pulls up to 128 records per fetch, immediately requesting the next batch while behind in fixed-leader mode. It polls again after 100 ms when caught up or after a failed fetch. A persistent follower resumes from its recovered log-end offset. In fixed-leader mode, a leader outage pauses production and replication for that partition. Clearing a network fault allows subsequent requests to succeed. A persistent broker recovers its saved records; an in-memory broker cannot. The controller is also a single in-memory process.
 
-Ordering exists only within a partition. There is no global record order, and timestamps do not establish one. Consumer positions are local and volatile; no groups or committed offsets exist yet. A lost response may hide a successful append, so retrying a produce manually can create duplicates. Exactly-once delivery is not promised.
+Ordering exists only within a partition. There is no global record order, and timestamps do not establish one. Standalone consumer positions are local. Consumer groups store committed offsets in the controller's memory. A lost response may hide a successful append, so retrying a produce manually can create duplicates. Exactly-once delivery is not promised.
 
 ### Interactive web playground
 

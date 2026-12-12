@@ -27,7 +27,7 @@ const DefaultTimeout = 5 * time.Second
 // duplicate records. This transport provides neither deduplication nor failover.
 type HTTPBrokerClient struct{ client *http.Client }
 
-// HTTPControllerClient bootstraps metadata from one controller destination.
+// HTTPControllerClient calls one controller destination.
 // It is safe for concurrent use. Construct it with NewHTTPControllerClient.
 type HTTPControllerClient struct {
 	client  *http.Client
@@ -234,6 +234,31 @@ func (c *HTTPControllerClient) CreateTopic(ctx context.Context, name string, num
 	var out protocol.EmptyResponse
 	req := protocol.CreateTopicRequest{Name: name, Partitions: numPartitions, ReplicationFactor: replicationFactor}
 	return request(ctx, c.client, c.baseURL, "POST", "/topics", req, &out)
+}
+
+// SyncGroup joins or renews a member and fetches its current assignment.
+func (c *HTTPControllerClient) SyncGroup(ctx context.Context, req protocol.GroupSyncRequest) (protocol.GroupSyncResponse, error) {
+	var out protocol.GroupSyncResponse
+	if err := request(ctx, c.client, c.baseURL, "POST", "/groups/sync", req, &out, "generation", "partitions"); err != nil {
+		return protocol.GroupSyncResponse{}, err
+	}
+	if out.Generation == "" {
+		return protocol.GroupSyncResponse{}, errors.New("empty group generation in sync response")
+	}
+	previous := -1
+	for _, p := range out.Partitions {
+		if p.Partition <= previous || p.NextOffset < 0 {
+			return protocol.GroupSyncResponse{}, errors.New("invalid partition assignment in group sync response")
+		}
+		previous = p.Partition
+	}
+	return out, nil
+}
+
+// CommitGroup saves a processed position. A failed response may hide a commit.
+func (c *HTTPControllerClient) CommitGroup(ctx context.Context, req protocol.GroupCommitRequest) error {
+	var out protocol.EmptyResponse
+	return request(ctx, c.client, c.baseURL, "POST", "/groups/commit", req, &out)
 }
 
 // Metadata returns published ownership and registered destinations.

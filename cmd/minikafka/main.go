@@ -32,6 +32,7 @@ func main() {
 type usageError struct{ error }
 
 type uncertainProduce struct{ error }
+type unconfirmedGroupCommit struct{ error }
 
 func invalid(format string, args ...any) error { return usageError{fmt.Errorf(format, args...)} }
 
@@ -95,13 +96,14 @@ Commands:
   produce TOPIC [--key KEY] [--value VALUE]  (otherwise read stdin lines)
   produce-bulk TOPIC [--count 100] [--keys 10]
   consume TOPIC [--partition N] [--from OFFSET] [--follow]
+  consume TOPIC --follow --group NAME
   dashboard --listen 127.0.0.1:8080 [--playground]
   describe
   dump --broker ID
 Network commands accept --timeout 5s; clients and brokers accept --controller localhost:9090.
 Use COMMAND --help for flags. Offsets order records only within a partition.
 Brokers persist records in ./data by default; --data-dir changes it and --in-memory disables disk storage.
-Controller metadata and consumer positions remain in memory.
+Controller metadata and group offsets remain in memory.
 `
 
 func run(ctx context.Context, args []string, in io.Reader, stdout, stderr io.Writer) int {
@@ -133,7 +135,8 @@ func cancellationOnly(err error) bool {
 	if err == nil {
 		return true
 	}
-	if _, ok := err.(uncertainProduce); ok {
+	switch err.(type) {
+	case uncertainProduce, unconfirmedGroupCommit:
 		return false
 	}
 	if many, ok := err.(interface{ Unwrap() []error }); ok {
@@ -219,6 +222,7 @@ func visited(fs *flag.FlagSet, name string) bool {
 type options struct {
 	controller, listen, advertise, key, value string
 	acks                                      string
+	group                                     string
 	timeout, interval                         time.Duration
 	replicaLagTimeout                         time.Duration
 	id, partitions, count, keys, partition    int
@@ -272,7 +276,7 @@ func dispatch(ctx context.Context, args []string, in io.Reader, out, diag *outpu
 		out.printf("\n")
 		fs.PrintDefaults()
 		if command == "consume" {
-			out.printf("One-shot reads independent startup high watermark snapshots; --follow retains local positions.\nOffset errors require an explicit restart with --from. Timestamps imply no global order.\n")
+			out.printf("One-shot reads each partition to its startup high watermark. Standalone --follow retains local positions.\nWith --follow --group NAME, the controller assigns partitions and stores offsets in memory.\nUse --from to reset standalone offsets. Timestamps imply no global order.\n")
 		}
 	}
 	defaultTimeout := 5 * time.Second
@@ -317,6 +321,7 @@ func dispatch(ctx context.Context, args []string, in io.Reader, out, diag *outpu
 		fs.IntVar(&o.partition, "partition", -1, "one partition; omit for all")
 		fs.Int64Var(&o.from, "from", 0, "starting offset for each partition")
 		fs.BoolVar(&o.follow, "follow", false, "continue polling, including after partition failures")
+		fs.StringVar(&o.group, "group", "", "join a group with --follow; the group manages partition assignment and offsets")
 		fs.DurationVar(&o.interval, "poll-interval", 500*time.Millisecond, "positive follow poll interval")
 	case "dump":
 		fs.BoolVar(&o.timestamps, "timestamps", false, "append observational Unix-millisecond timestamps")
@@ -379,6 +384,14 @@ func dispatch(ctx context.Context, args []string, in io.Reader, out, diag *outpu
 		if (visited(fs, "partition") && o.partition < 0) || o.from < 0 || o.interval <= 0 {
 			return invalid("partition/from must be nonnegative and poll-interval positive")
 		}
+		if visited(fs, "group") {
+			if strings.TrimSpace(o.group) == "" || !o.follow {
+				return invalid("--group requires a nonblank name and --follow")
+			}
+			if visited(fs, "from") || visited(fs, "partition") {
+				return invalid("--group cannot be used with --from or --partition")
+			}
+		}
 	case "dump":
 		if !visited(fs, "broker") {
 			return invalid("--broker is required")
@@ -402,6 +415,9 @@ func dispatch(ctx context.Context, args []string, in io.Reader, out, diag *outpu
 	case "produce", "produce-bulk":
 		return produce(ctx, command, pos[0], o, visited(fs, "value"), in, mc, bc, out)
 	case "consume":
+		if o.group != "" {
+			return consumeGroup(ctx, pos[0], o, mc, bc, out, diag)
+		}
 		return consume(ctx, pos[0], o, mc, bc, out, diag)
 	case "describe":
 		return describe(ctx, mc, bc, out, diag)

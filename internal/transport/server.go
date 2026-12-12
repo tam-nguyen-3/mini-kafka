@@ -265,7 +265,7 @@ func urlQuery(r *http.Request) (map[string][]string, error) {
 	return q, nil
 }
 
-// NewControllerServer exposes metadata and cancellation-aware topic creation.
+// NewControllerServer exposes cluster metadata, topic creation, and group coordination.
 func NewControllerServer(c *controller.Controller) http.Handler {
 	return routes(map[string]endpoint{
 		"/brokers": {"POST", func(w http.ResponseWriter, r *http.Request) {
@@ -317,6 +317,29 @@ func NewControllerServer(c *controller.Controller) http.Handler {
 				return
 			}
 			if err := c.CreateTopic(r.Context(), req.Name, req.Partitions, req.ReplicationFactor); err != nil {
+				writeError(w, err)
+				return
+			}
+			writeJSON(w, 200, protocol.EmptyResponse{})
+		}},
+		"/groups/sync": {"POST", func(w http.ResponseWriter, r *http.Request) {
+			var req protocol.GroupSyncRequest
+			if !decodeBody(w, r, &req, "group", "topic", "member") {
+				return
+			}
+			state, err := c.SyncGroup(req)
+			if err != nil {
+				writeError(w, err)
+				return
+			}
+			writeJSON(w, 200, state)
+		}},
+		"/groups/commit": {"POST", func(w http.ResponseWriter, r *http.Request) {
+			var req protocol.GroupCommitRequest
+			if !decodeBody(w, r, &req, "group", "member", "generation", "partition", "nextOffset") {
+				return
+			}
+			if err := c.CommitGroup(req); err != nil {
 				writeError(w, err)
 				return
 			}

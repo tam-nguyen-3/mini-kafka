@@ -54,9 +54,9 @@ type topicPlan struct {
 	partitions        []partitionAssignment
 }
 
-// Controller owns metadata, never broker-local logs. Construct it with New.
+// Controller owns metadata and consumer groups. Construct it with New.
 // Methods are safe for concurrent use; a Controller must not be copied.
-// All state is lost on restart. Broker liveness affects new placements only.
+// All state is lost on restart.
 type Controller struct {
 	// LeaderElection enables leased leadership for new topics. Set before use.
 	LeaderElection bool
@@ -68,6 +68,7 @@ type Controller struct {
 	pending    map[string]topicPlan
 	published  map[string][]broker.PartitionMetadata
 	elections  map[broker.TopicPartition]*partitionLeadership
+	groups     map[string]*consumerGroup
 }
 
 // New creates a controller, rejecting a nil BrokerClient.
@@ -82,6 +83,7 @@ func New(client BrokerClient) (*Controller, error) {
 		pending:    make(map[string]topicPlan),
 		published:  make(map[string][]broker.PartitionMetadata),
 		elections:  make(map[broker.TopicPartition]*partitionLeadership),
+		groups:     make(map[string]*consumerGroup),
 	}, nil
 }
 
