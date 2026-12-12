@@ -127,7 +127,11 @@ func serve(ctx context.Context, command string, o options, diag *output) (result
 		var workers sync.WaitGroup
 		workers.Go(func() { core.RunCheckpoints(workerCtx, logger) })
 		workers.Go(func() { core.RunReplication(workerCtx, mc, bc, logger) })
-		workers.Go(func() { runHeartbeats(workerCtx, mc, id, session, logger) })
+		workers.Go(func() {
+			controller.RunHeartbeats(workerCtx, func(ctx context.Context) error {
+				return mc.Heartbeat(ctx, id, session)
+			}, logger)
+		})
 		workers.Go(func() { core.RunLeadership(workerCtx, bc, logger) })
 		defer func() {
 			cancelWorkers()
@@ -164,21 +168,6 @@ func serve(ctx context.Context, command string, o options, diag *output) (result
 			serveErr = nil
 		}
 		return errors.Join(closeErr, serveErr)
-	}
-}
-
-func runHeartbeats(ctx context.Context, mc *transport.HTTPControllerClient, id broker.BrokerID, session string, logger *slog.Logger) {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for ctx.Err() == nil {
-		if err := mc.Heartbeat(ctx, id, session); err != nil && ctx.Err() == nil {
-			logger.Warn("broker heartbeat failed", "error", err)
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
 	}
 }
 

@@ -256,7 +256,9 @@ Ordering exists only within a partition. There is no global record order, and ti
 go run ./cmd/minikafka dashboard --playground
 ```
 
-Open `http://127.0.0.1:8080` and select **Start traffic**. The player starts a dedicated three-broker cluster with one replicated partition. Choose **Cut link** on a follower to see records accumulate while waiting for commit. Select **Heal link** to watch the backlog drain while sends continue. You can also **Stop broker** and **Restart broker**, one fault at a time. Broker restarts use the playground's temporary disk storage.
+Open `http://127.0.0.1:8080` and select **Start traffic**. The player starts a dedicated three-broker cluster with one replicated partition and leader election enabled. Choose **Cut link** on a follower to see records accumulate while waiting for commit. Select **Heal link** to watch the backlog drain while sends continue. You can also **Stop broker** and **Restart broker**, one fault at a time. Broker restarts use the playground's temporary disk storage.
+
+Open **Replication** at `/replication` to inspect the same running cluster. Stop the leader and watch the timeline record the stop, the controller's heartbeat timeout, and the new leader and epoch. Restart the stopped broker and select **Inspect follower** on its card to see its log-end offset, lag, and membership in the leader's in-sync replica set. The controller panel shows its own view of broker liveness and partition placement. Both inspectors stay live while you select past timeline events.
 
 Select a timeline event or move the slider to see the four stage counts at that moment. **Produced** counts send attempts, including rejected and unknown outcomes. **Logged** and **Committed** come from the leader. **Consumed** counts deliveries to the playground consumer. During a leader outage the chart leaves a gap and keeps the last observed counts labeled with their observation time.
 

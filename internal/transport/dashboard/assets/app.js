@@ -3,11 +3,6 @@ const $ = id => document.getElementById(id);
 const state = {session:null, cluster:null, topic:'', selected:null, sequence:0, pending:null, busy:false, producerBusy:false, following:false, assigned:false, positions:[], output:[], received:0, timer:null, inspectGeneration:0, next:null};
 const el = (tag, text, cls) => {const n=document.createElement(tag); if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n;};
 function message(id,text,tone=''){const n=$(id);n.textContent=text;n.className='message '+tone;}
-async function api(path,body){
- const response=await fetch('/api/'+path,{method:body===undefined?'GET':'POST',headers:body===undefined?{}:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(15000)});
- let data;try{data=await response.json();}catch{throw new Error('Response could not be read. The operation may have completed.');}
- if(!response.ok){const e=new Error(data.error||'Request failed');e.status=response.status;e.ambiguous=data.ambiguous;throw e;}return data;
-}
 function offset(id){const n=$(id),v=n.value.trim();const valid=/^\d+$/.test(v)&&BigInt(v)<=9223372036854775807n;n.setAttribute('aria-invalid',String(!valid));if(!valid){n.focus();throw new Error('Enter an offset from 0 to 9223372036854775807.');}return BigInt(v).toString();}
 function setOptions(node,items){const signature=JSON.stringify(items);if(node.dataset.options===signature)return;const old=node.value;node.replaceChildren(...items.map(([value,label])=>{const o=el('option',label);o.value=value;return o;}));if(items.some(i=>i[0]===old))node.value=old;node.dataset.options=signature;}
 function buttons(){
