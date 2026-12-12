@@ -128,6 +128,16 @@ Consumer `GET /fetch` returns records below HW and reports both `highWatermark` 
 
 Run `go test ./internal/experiment -run '^TestHighWatermarkWithSlowFollower$' -count=1` to hold one follower at 256 and append through offset 999. The test checks that the consumer receives the remaining 744 records once the slow follower times out, and that the follower rejoins after catching up.
 
+### Compare acknowledgment policies in a follower outage
+
+```sh
+./scripts/demo.sh --scenario replication
+```
+
+The runner starts a fresh three-broker cluster for each minimum in-sync replica setting, 3 and 2. In both passes it stops the same follower and shows an `acks=1` write returning while the consumer still sees only the committed prefix. With a minimum of 3, a pending `acks=all` write waits for the follower to return and a fresh request is rejected before append. With a minimum of 2, both replicated acknowledgments can succeed while the follower is still offline.
+
+The run prints ISR, log-end offset, high watermark, acknowledgment outcomes, and consumer offsets. After the restart it checks the exact records on all three replicas. The output directory contains the combined transcript and per-pass broker logs. See the [experiment write-up](experiments/replication/isr-outage.md) for the setup and observed results.
+
 ## Verify replication across three brokers
 
 On the three-broker cluster above, create a fresh single-partition topic and produce 1,000 records. The leader assigns offsets 0 through 999.

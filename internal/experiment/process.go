@@ -26,10 +26,11 @@ import (
 const requestTimeout = 250 * time.Millisecond
 const commandTimeout = 3 * time.Second
 
-// Config selects the executable, retained logs, and optional live transcript.
+// Config selects the executable, scenario, retained logs, and optional live transcript.
 // OutputDir must not already contain a transcript; an empty path creates one.
 type Config struct {
 	Binary, OutputDir string
+	Scenario          string
 	Writer            io.Writer
 }
 type buffer struct {
@@ -99,6 +100,15 @@ type runner struct {
 // Run retains logs on success and failure. The caller owns its cancellation
 // context; all subprocesses and proxy listeners are released before returning.
 func Run(ctx context.Context, cfg Config) (err error) {
+	var passMessage string
+	switch cfg.Scenario {
+	case "":
+		passMessage = "PASS: all six scenarios and cleanup complete."
+	case "replication":
+		passMessage = "PASS: both replication policies and cleanup complete."
+	default:
+		return fmt.Errorf("unknown scenario %q (expected replication or no scenario)", cfg.Scenario)
+	}
 	r, err := newRunner(cfg)
 	if err != nil {
 		return err
@@ -106,12 +116,15 @@ func Run(ctx context.Context, cfg Config) (err error) {
 	defer func() {
 		err = errors.Join(err, r.close(), r.outputErr)
 		if err == nil {
-			_, writeErr := fmt.Fprintln(cfgWriter(cfg), "PASS: all six scenarios and cleanup complete.")
+			_, writeErr := fmt.Fprintln(cfgWriter(cfg), passMessage)
 			err = errors.Join(err, writeErr)
 		}
 		_, writeErr := fmt.Fprintf(cfgWriter(cfg), "Logs retained in %s\n", r.cfg.OutputDir)
 		err = errors.Join(err, writeErr)
 	}()
+	if cfg.Scenario == "replication" {
+		return r.replication(ctx)
+	}
 	if err = r.startCluster(ctx); err != nil {
 		return err
 	}
@@ -221,7 +234,7 @@ func (r *runner) reserve() (net.Listener, error) {
 	}
 	return l, err
 }
-func (r *runner) startCluster(ctx context.Context) error {
+func (r *runner) startCluster(ctx context.Context, brokerFlags ...string) error {
 	// Reserved ports are released immediately before their subprocess binds. A
 	// collision is a startup failure, never permission to attach to another server.
 	ctlSlot, err := r.reserve()
@@ -272,7 +285,7 @@ func (r *runner) startCluster(ctx context.Context) error {
 	}
 	for i := 0; i < 3; i++ {
 		_ = slots[i].Close()
-		child, err := r.startBroker(ctx, i, false)
+		child, err := r.startBroker(ctx, i, false, brokerFlags...)
 		if err != nil {
 			return err
 		}
@@ -281,21 +294,17 @@ func (r *runner) startCluster(ctx context.Context) error {
 	r.printf("cluster ready: controller=%s; advertised brokers=%v\n", r.controllerAddr, r.targets)
 	return nil
 }
-func (r *runner) startBroker(ctx context.Context, i int, restart bool) (*child, error) {
+func (r *runner) startBroker(ctx context.Context, i int, restart bool, brokerFlags ...string) (*child, error) {
 	name := fmt.Sprintf("broker-%d", i+1)
 	if restart {
 		name += "-restart"
 	}
-	args := []string{"broker", "--in-memory", "--id", fmt.Sprint(i + 1), "--listen", r.backendAddrs[i], "--advertise", r.targets[i].Addr, "--controller", r.controllerAddr}
-	switch i {
-	case 0:
-		args = append(args, "--clock-step=-1s")
-	case 1:
-		args = append(args, "--clock-offset=1h")
-	case 2:
-		args = append(args, "--clock-offset=-1h")
+	args := []string{"broker", "--id", fmt.Sprint(i + 1), "--listen", r.backendAddrs[i], "--advertise", r.targets[i].Addr, "--controller", r.controllerAddr}
+	if len(brokerFlags) == 0 {
+		clockFlags := [...]string{"--clock-step=-1s", "--clock-offset=1h", "--clock-offset=-1h"}
+		brokerFlags = []string{"--in-memory", clockFlags[i]}
 	}
-	c, err := r.start(name, args...)
+	c, err := r.start(name, append(args, brokerFlags...)...)
 	if err != nil {
 		return nil, err
 	}
