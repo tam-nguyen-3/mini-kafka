@@ -2,8 +2,6 @@
 
 A from-scratch Go project for learning distributed messaging. Mini-Kafka splits topics into ordered partitions stored by independent broker processes. A controller manages partition ownership; producers and consumers communicate directly with the owning brokers over HTTP/JSON.
 
-**Current status:** distribution, partition ordering, disk persistence, and pull-based partition replication are implemented, with CLI inspection and repeatable failure experiments. Brokers persist records by default and recover their local partitions at startup. Partition leader election is available as a controller option. Consumer groups are planned. This project uses its own protocol and is not compatible with Apache Kafka clients.
-
 ## Requirements
 
 - Go **1.27 or newer**, as specified in [go.mod](go.mod).
@@ -12,253 +10,240 @@ A from-scratch Go project for learning distributed messaging. Mini-Kafka splits 
 
 The application uses the Go standard library. No Docker, Kafka installation, or external Go dependencies are required.
 
-## Quick start: run the distributed demo
+## How it works
 
-From the repository root:
-
-```sh
-./scripts/demo.sh
-```
-
-The script builds temporary binaries and launches one controller and three broker **OS processes**, each on its own port. The demo explicitly uses `--in-memory` to demonstrate data loss after a broker crash. A Go experiment runner injects faults through local HTTP proxies, checks the results, and shuts down its child processes on completion or interruption. Ports are selected automatically.
-
-Watch the printed process IDs, partition ownership tables, record offsets, and assertions. Expected failed requests are part of the experiment. A successful run ends with:
+(example: 3 brokers, 1 controller, 1 topic, 6 partitions, RF=2)
 
 ```text
-PASS: all six scenarios and cleanup complete.
+Control requests
+  Clients    -- create topics, read metadata --------> Controller :9090
+  Brokers    -- register, heartbeat, read metadata --> Controller
+  Controller -- assign partition replicas -----------> Brokers
+  Brokers    -- sync leadership (election enabled) --> Controller
+
+Initial placement (six partitions, replication factor 2)
+                 Broker 1 :9091   Broker 2 :9092   Broker 3 :9093
+  Leader for     P0, P3           P1, P4           P2, P5
+  Follower for   P2, P5           P0, P3           P1, P4
+
+Record requests for P0
+  Clients -- produce / fetch --> Broker 1 <-- replica pull -- Broker 2
+                                 (leader)                     (follower)
 ```
 
-The runner prints a directory containing retained logs and a transcript. See the [experiment guide](docs/demo.md) for the full procedure and expected results.
+The controller tracks brokers and assigns a leader and replicas for each partition. Producers use that metadata to send records directly to the partition leader. A key selects the same partition while the partition count stays fixed, and offsets define record order within that partition.
 
-## Run and inspect a cluster manually
+Each broker stores its replicas in append-only logs. Followers pull records from the leader, and consumers read the committed prefix of each log. Brokers use disk storage by default and replay their logs when they restart.
 
-Run all commands from the repository root. Build the CLI once:
+Mini-Kafka uses its own HTTP/JSON protocol. The controller keeps metadata in memory, and each consumer tracks its own offsets. Optional partition leader election can promote an eligible replica while the controller is running.
+
+## Run a cluster by hand
+
+Start your own brokers, produce and consume records, compare replicas, and see what survives a restart. For each new broker you wish to add to the system, start a new terminal session with a different port. The example below uses 3 brokers, 1 controller, and 1 terminal session for CLI commands. 
+
+### Start the cluster
+
+From the repository root, build the CLI into a fresh working directory. Copy the printed `cd` command into each terminal you use for this walkthrough. The brokers will create their `data/` directory there.
 
 ```sh
-go build -o /tmp/minikafka ./cmd/minikafka
+cluster_dir=$(mktemp -d /tmp/minikafka-cluster.XXXXXX)
+go build -o "$cluster_dir/minikafka" ./cmd/minikafka
+printf 'cd %s\n' "$cluster_dir"
 ```
-
-Use four terminals for the servers. Start the controller first, then wait for each server's `ready` message. Ports 9090-9093 must be available. If they are occupied, choose unused ports and update the corresponding `--listen`, `--advertise`, and `--controller` addresses throughout the examples.
-
-**Terminal 1: controller**
+**Controller**
 
 ```sh
-/tmp/minikafka controller --listen 127.0.0.1:9090
+./minikafka controller --listen 127.0.0.1:9090
 ```
 
-**Terminals 2, 3, and 4: one broker per terminal**
+**Broker 1**
 
 ```sh
-# Terminal 2
-/tmp/minikafka broker --id 1 --listen 127.0.0.1:9091 --advertise 127.0.0.1:9091 --controller 127.0.0.1:9090
+./minikafka broker --id 1 --listen 127.0.0.1:9091 \
+  --advertise 127.0.0.1:9091 --controller 127.0.0.1:9090
 ```
+
+**Broker 2**
 
 ```sh
-# Terminal 3
-/tmp/minikafka broker --id 2 --listen 127.0.0.1:9092 --advertise 127.0.0.1:9092 --controller 127.0.0.1:9090
+./minikafka broker --id 2 --listen 127.0.0.1:9092 \
+  --advertise 127.0.0.1:9092 --controller 127.0.0.1:9090
 ```
+
+**Broker 3**
 
 ```sh
-# Terminal 4
-/tmp/minikafka broker --id 3 --listen 127.0.0.1:9093 --advertise 127.0.0.1:9093 --controller 127.0.0.1:9090
+./minikafka broker --id 3 --listen 127.0.0.1:9093 \
+  --advertise 127.0.0.1:9093 --controller 127.0.0.1:9090
 ```
 
-In a **fifth terminal**, create a topic after all brokers are ready:
+
+## Produce, consume, and inspect
+
+In the client terminal, create a six-partition topic and inspect its placement. With broker IDs 1, 2, and 3 online, broker 1 leads partitions 0 and 3, broker 2 leads 1 and 4, and broker 3 leads 2 and 5.
 
 ```sh
-/tmp/minikafka topic create orders --partitions 6 --controller 127.0.0.1:9090
-/tmp/minikafka describe --controller 127.0.0.1:9090
+./minikafka topic create orders --partitions 6
+./minikafka describe
 ```
 
-Broker 1 should own partitions 0 and 3, broker 2 partitions 1 and 4, and broker 3 partitions 2 and 5. With a fresh data directory, each initially has a log-end offset (LEO) of 0: the offset of its next append.
-
-To assign two brokers to each partition of a new topic, run:
+Produce two records with the same key, then consume them. On the fresh topic, both records should appear in one partition at offsets 0 and 1.
 
 ```sh
-/tmp/minikafka topic create payments --partitions 3 --replication-factor 2 --controller 127.0.0.1:9090
+./minikafka produce orders --key order-42 --value created
+./minikafka produce orders --key order-42 --value paid
+./minikafka consume orders
 ```
 
-The replication factor defaults to 1. For new placements, it cannot exceed the number of online brokers. With brokers 1, 2, and 3 online and a replication factor of 2, the replica lists are [1,2], [2,3], and [3,1]. The first broker in each list is the leader.
-
-Brokers cache the controller’s placement and keep separate logs for their assigned replicas. Only the leader accepts writes. A write sent to a follower returns HTTP 409 (not_leader) before appending. The storage inspector can read any local replica.
-
-Each follower fetches from its own log-end offset and preserves the leader’s offsets, timestamps, keys, and values. With the default acks=1, the leader acknowledges a write as soon as it appends locally, so followers may still be catching up.
-Produce two records with the same key and read them back:
+The producer hashes a nonempty key to choose a partition and uses round robin for empty keys. Each partition starts at offset 0. Reading a record leaves it available for later reads.
 
 ```sh
-/tmp/minikafka produce orders --key order-42 --value created --controller 127.0.0.1:9090
-/tmp/minikafka produce orders --key order-42 --value paid --controller 127.0.0.1:9090
-/tmp/minikafka consume orders --controller 127.0.0.1:9090
+./minikafka produce-bulk orders --count 12 --keys 6
+./minikafka describe
+./minikafka dump --broker 1 --timestamps
+./minikafka consume orders --partition 0 --from 0
 ```
 
-Both records should have the same partition and offsets 0 and 1. Keys select stable partitions while the partition count stays fixed. Reading records does not remove them.
+`describe` shows each partition's leader, replicas, log-end offset, and high watermark. `dump` shows records stored on one broker, including pending records. Use `--timestamps` with `consume` or `dump` to see when the leader logged each record. Offsets determine order within a partition even when timestamps disagree.
 
-Send more data and inspect broker-local storage:
+Use `./minikafka consume orders --follow --from 0` in another terminal to watch new records arrive. A one-shot consume stops at each partition's starting high watermark. It can print records from healthy partitions and still report a failure for another partition. Apply `--from` when restarting a consumer to resume at a known offset.
+
+### Verify replication
+
+Each partition gets one replica by default. For new topics, the replication factor can be at most the number of online brokers. The controller places replicas across brokers and selects the first assigned broker as the initial leader. For example, three partitions at replication factor 2 receive these assignments.
+
+| Partition | Leader | Follower |
+| --- | --- | --- |
+| 0 | Broker 1 | Broker 2 |
+| 1 | Broker 2 | Broker 3 |
+| 2 | Broker 3 | Broker 1 |
+
+Create a fresh topic with one partition and three replicas. Produce 1,000 records so that each broker should eventually hold offsets 0 through 999.
 
 ```sh
-/tmp/minikafka produce-bulk orders --count 12 --keys 6 --controller 127.0.0.1:9090
-/tmp/minikafka describe --controller 127.0.0.1:9090
-/tmp/minikafka dump --broker 1 --controller 127.0.0.1:9090
-/tmp/minikafka consume orders --partition 0 --from 0 --controller 127.0.0.1:9090
+./minikafka topic create replica-check --partitions 1 --replication-factor 3
+./minikafka produce-bulk replica-check --count 1000
 ```
 
-`describe` lists the leader, its LEO, its high watermark (HW), and the assigned replicas. `dump` shows records stored on one broker. Record tables contain `TOPIC`, `PARTITION`, `BROKER`, `OFFSET`, `KEY`, and `VALUE`. Offsets start at zero independently in each partition. Add `--timestamps` to `consume` or `dump` to inspect stored wall-clock timestamps.
-
-To watch new records as they arrive:
-
-```sh
-/tmp/minikafka consume orders --follow --from 0 --controller 127.0.0.1:9090
-```
-
-Produce another record from a separate client terminal. Stop the consumer and each server with Ctrl-C. Restarting a persistent broker with the same ID, data directory, and advertised address restores its local partitions and records. The controller's metadata and consumer positions remain in memory; see the restart procedure below.
-
-Commands accept `--help`; network requests accept a positive `--timeout` (normally `5s`). One-shot consumption reads to each partition's independently captured startup HW; it is not an atomic cluster-wide snapshot. A partial failure can print healthy records and still exit nonzero.
-
-## Consumer visibility and the high watermark
-
-The leader tracks each assigned follower’s reported log-end offset. A follower requesting offset 256 confirms it has appended offsets 0 through 255. The leader advances the partition’s high watermark to the minimum LEO among its in-sync replicas (ISR), including itself. On assignment or restart, each follower gets one timeout window to report fresh progress. During that window, a follower with no report contributes zero.
-
-The broker flag `--replica-lag-time-max` sets the timeout and defaults to `30s`. The leader removes a follower from ISR if it goes that long without a valid fetch or without catching up to a log end the leader observed during replication. A removed follower can still fetch and rejoin after catching up through at least the current HW. The leader’s `GET /state` response includes the current `isr` list for each partition it leads.
-
-Set `--min-in-sync-replicas` on the brokers to require a minimum ISR size before the high watermark can advance. It defaults to 1, counts the leader, and is capped at the partition's replication factor. Below the minimum, consumers can still read the previously committed prefix while newer appends wait for replication.
-
-Use `produce --acks=all` or `produce-bulk --acks=all` to wait until the high watermark passes each record's offset and the ISR meets the minimum. The default `--acks=1` acknowledges the local append. For `acks=all`, a write that starts below the minimum is rejected before append with `not_enough_replicas`. If ISR falls below the minimum after append, the producer waits for recovery until its request deadline, subject to a 20-second broker wait limit. A timeout can leave the record appended, and an explicit retry may create a duplicate.
-
-Consumer `GET /fetch` returns records below HW and reports both `highWatermark` and `logEndOffset`. With LEO 1000 and HW 256, a poll at offset 256 returns an empty batch and keeps its position. Replication uses `GET /replica-fetch` with the assigned `followerId` and reads through the physical LEO. The CLI `dump` and dashboard inspector use `GET /local-fetch` to show local records, including pending ones. Consumer and inspection reads never acknowledge replication progress.
-
-Run `go test ./internal/experiment -run '^TestHighWatermarkWithSlowFollower$' -count=1` to hold one follower at 256 and append through offset 999. The test checks that the consumer receives the remaining 744 records once the slow follower times out, and that the follower rejoins after catching up.
-
-### Compare acknowledgment policies in a follower outage
-
-```sh
-./scripts/demo.sh --scenario replication
-```
-
-The runner starts a fresh three-broker cluster for each minimum in-sync replica setting, 3 and 2. In both passes it stops the same follower and shows an `acks=1` write returning while the consumer still sees only the committed prefix. With a minimum of 3, a pending `acks=all` write waits for the follower to return and a fresh request is rejected before append. With a minimum of 2, both replicated acknowledgments can succeed while the follower is still offline.
-
-The run prints ISR, log-end offset, high watermark, acknowledgment outcomes, and consumer offsets. After the restart it checks the exact records on all three replicas. The output directory contains the combined transcript and per-pass broker logs. See the [experiment write-up](experiments/replication/isr-outage.md) for the setup and observed results.
-
-## Verify replication across three brokers
-
-On the three-broker cluster above, create a fresh single-partition topic and produce 1,000 records. The leader assigns offsets 0 through 999.
-
-```sh
-/tmp/minikafka topic create replica-check --partitions 1 --replication-factor 3
-/tmp/minikafka produce-bulk replica-check --count 1000
-```
-
-Capture each broker’s local records. The filter selects the test partition and keeps the offset, key, value, and timestamp. Run this block again if a follower is still catching up.
+Compare the offset, key, value, and timestamp columns of the records stored on each broker. If a follower is still catching up, give it a moment and run the comparison again.
 
 ```sh
 replica_dir=$(mktemp -d)
 for id in 1 2 3; do
-  /tmp/minikafka dump --broker "$id" --timestamps |
+  ./minikafka dump --broker "$id" --timestamps |
     awk -F '\t' '$1 == "\"replica-check\"" && $2 == 0' |
     cut -f4-7 > "$replica_dir/$id"
 done
+
 test "$(wc -l < "$replica_dir/1")" -eq 1000 &&
   cmp "$replica_dir/1" "$replica_dir/2" &&
   cmp "$replica_dir/1" "$replica_dir/3" &&
-  echo "All three replicas contain identical records at all 1,000 offsets."
+  echo "All three replicas match at all 1,000 offsets."
 ```
 
-The automated equivalent also stops and restarts a persistent follower during production. Run it with `go test ./internal/experiment -run '^TestPullReplication$' -count=1`.
+#### Record visibility and acknowledgments
 
-## Disk storage and restart
+A partition's **log-end offset** (LEO) is the offset of its next append. A follower fetches from its own LEO and preserves the leader's offsets, timestamps, keys, and values. A request starting at offset 256 tells the leader that the follower has appended offsets 0 through 255.
 
-CLI brokers use `--data-dir ./data` by default, relative to the working directory. Set `--data-dir /path/to/storage` to choose a different root, or `--in-memory` for temporary storage. These two flags cannot be combined. In-process `Broker` zero values and `NewWithClock` still use memory; `NewPersistentWithClock` opens disk storage.
+The **high watermark** is the first offset outside the committed prefix. The leader uses the lowest LEO among its in-sync replicas, including itself, to advance it. A consumer at offset 256 with a high watermark of 256 waits there even if the leader has appended 1,000 records. A local dump can already show those pending records.
 
-Each local partition copy has one file:
+A follower can leave the **in-sync replica set** (ISR) when it stops fetching or falls behind for longer than `--replica-lag-time-max`, which defaults to 30 seconds. A follower that catches up through the current high watermark can rejoin. Use `--min-in-sync-replicas` to set the minimum set size needed for the high watermark to advance. It defaults to 1, counts the leader, and is capped at the replication factor.
 
-```text
-<data-dir>/broker-<id>/v1.<base32-topic>/<partition>.log
-data/broker-1/v1.n5zgizlsom/0.log  # topic "orders", partition 0
-```
-
-Topic directories use a `v1.` prefix followed by lowercase, unpadded Base32. Startup rejects directories from the earlier experimental Base64 layout and leaves their files intact. Keep one broker process per broker directory. Newly created directories have mode `0700` and files have mode `0600`.
-
-Files contain one JSON record per newline, including offset, timestamp, key, and value. Every append writes the complete record before publishing to the in-memory `records []Record` read cache and acknowledging success. Reads use this cache, and the LEO includes all successfully written records. An acknowledgment means the OS accepted the write; it does not confirm durable storage. Record flushing during normal operation and shutdown is left to the OS, with no per-append, background, or close-time sync. An OS crash or power failure can lose acknowledged records, and there is no application-controlled maximum loss window. Startup/recovery and new directory entries are still explicitly synced.
-
-At startup the broker discovers all saved local partitions, replays records into the cache, and resumes offsets before listening or registering. Empty partitions are recovered too. An unterminated final line is truncated and the repair synced. Malformed complete records, missing fields, nonsequential offsets, and invalid storage paths fail startup. Keep unrelated files outside the broker directory.
-
-Persistent brokers write changed leader high watermarks to `hw.checkpoint` in the broker directory every five seconds and on orderly shutdown. In fixed-leader mode, a replicated partition exposes its checkpointed prefix after a crash once the controller confirms leadership. New follower reports can then advance visibility through records committed since the last checkpoint. Existing data directories without a checkpoint start replicated partitions at HW zero. A corrupt checkpoint or a watermark beyond the recovered log end fails startup. The checkpoint file is synced independently of record data files.
-
-If a broker alone restarts while its controller stays running, restart it with the same ID, data directory, and advertised address. After registration, the broker refreshes its cached placements from the controller before reporting ready. Recovered logs accept writes only after confirmation of local leadership. For example, stop broker 1 above and rerun its original command; `dump --broker 1` should show the saved records and new appends continue at the previous LEO.
-
-For fixed-leader topics, if the controller also restarts, restart brokers with the same IDs to register fresh heartbeat sessions. Recreate the topics with their original partition counts and replication factors after all brokers are online. Stop all brokers holding old assignments before rebuilding the controller with different placement. Upgrade the controller and brokers together to use heartbeat sessions. Consumer positions must be supplied again using `--from`.
-
-## Broker heartbeats
-
-After registration, each broker sends a heartbeat to the controller every second. The controller considers a broker offline after five seconds without a valid heartbeat. A heartbeat from the current session restores online status. Re-registering the broker creates a new session, so delayed heartbeats from a previous process cannot refresh it.
-
-Read broker status at `GET /brokers/status` on the controller, for example `curl http://127.0.0.1:9090/brokers/status`. Offline brokers remain in cluster metadata. They are excluded when reserving placement for a new topic, while existing partitions and retries of reserved placements retain their original assignments.
-
-## Partition leader election
-
-Start the controller with `--leader-election` to enable failover for new topics. Upgrade the controller and brokers together. A partition leader renews a short serving lease and submits high-watermark advances to the controller. Consumer visibility and `acks=all` use the approved watermark. A leader whose lease expires refuses writes, even if clients can still reach it.
-
-After a heartbeat timeout and the old lease's hold period, the controller can promote an online assigned replica. Its current session must prove a matching log prefix through the approved watermark. With no eligible replica, the partition stays unavailable. Promotion increments the leader epoch, discards uncommitted tails, and rebuilds divergent follower copies from the replacement leader.
-
-Election recovery assumes the controller stays running. It stores leases and approved watermarks in memory. Preserve the broker data directories if the controller loses its state, and recover that state before recreating election-enabled topics. A leader-only acknowledgment can still precede commitment.
-
-A failed or partial write leaves the cache unchanged and blocks further appends to that log until reopening. A complete record can nevertheless survive on disk, so a `storage_error` response from produce has an uncertain outcome. The CLI reports this and does not retry automatically; an explicit retry may duplicate a record. Delayed OS writeback errors may surface later and cannot reliably be reported through the original produce response. Orderly shutdown drains HTTP requests and closes partition files; closing a file does not guarantee pending writes have reached durable storage.
-
-## Architecture and code map
-
-```text
-                 Controller :9090
-              registry and ownership
-                /      |      \
-           Broker 1 Broker 2 Broker 3
-             :9091    :9092    :9093
-              P0,3     P1,4     P2,5
-                ^       ^       ^
-                +--- Clients ---+
-             direct produce / fetch
-          (metadata from the controller)
-```
-
-Each broker owns a private append-only log for each assigned partition, backed by a `.log` file by default and an in-memory read cache. The controller handles metadata and assignment, not record traffic. Core broker, controller, and client logic depends on interfaces; HTTP adapters live in transport.
-
-| Location | Responsibility |
+| Producer flag | When the broker acknowledges |
 | --- | --- |
-| [internal/broker](internal/broker) | Records, append-only logs, partition identity, ownership checks, and state snapshots |
-| [internal/controller](internal/controller) | Broker registration, topic creation, partition placement, and metadata |
-| [internal/client](internal/client) | Key partitioning, producer routing, consumer positions, and polling |
-| [internal/protocol](internal/protocol) | Shared JSON request/response types and error codes |
-| [internal/transport](internal/transport) | HTTP servers/clients, fault proxies, and the experimental browser dashboard |
-| [cmd/minikafka](cmd/minikafka) | CLI commands, process lifecycle, and inspection output |
-| [internal/experiment](internal/experiment) | Multi-process orchestration and failure assertions, launched through [cmd/minikafka-demo](cmd/minikafka-demo) |
-| [scripts/demo.sh](scripts/demo.sh) | Builds and launches the automated experiment |
+| `--acks=1` (default) | The leader has appended the record to its local log. |
+| `--acks=all` | The record's offset is below the high watermark and the minimum ISR size is met. |
 
-For a first code review, read:
+With `--acks=all`, a request that starts below the minimum ISR is rejected before append. If the ISR shrinks after append, the broker waits for recovery until the request deadline, subject to a 20-second broker wait limit. A timeout can leave a record in the log. Retrying that write can create a duplicate.
 
-1. [The log](internal/broker/log.go) and [its tests](internal/broker/log_test.go): append order, copied reads, and concurrency.
-2. [The broker](internal/broker/broker.go) and [controller](internal/controller/controller.go): local storage versus cluster metadata and assignment.
-3. [The HTTP server adapters](internal/transport/server.go): how network requests reach the core types.
-4. [The producer](internal/client/producer.go) and [consumer](internal/client/consumer.go): routing, positions, ordering, and partial failures.
-5. [The CLI](cmd/minikafka/main.go) and [experiment scenarios](internal/experiment/scenarios.go): how to operate and exercise the whole system.
+From the repository root, run the replication tests to exercise a persistent follower restart and a follower held behind the leader.
 
-Tests sit beside implementations as `*_test.go`. The [technical breakdown](breakdown.md) explains the algorithms, interfaces, and design decisions in more detail.
+```sh
+go test ./internal/experiment -run '^(TestPullReplication|TestHighWatermarkWithSlowFollower)$' -count=1
+```
 
-## Failures and current guarantees
+### Restart a broker
 
-The automated demo runs six scenarios:
+Stop broker 2 with Ctrl-C and keep the controller running. Broker 1 still leads `replica-check`, so you can append a record while its follower is offline.
 
-| Scenario | What to observe |
+```sh
+./minikafka produce replica-check --value during-restart
+```
+
+Start broker 2 again using its original command and the same working directory. It reloads its log from disk and fetches the records it missed. Once it reports `ready`, inspect its replica.
+
+```sh
+./minikafka dump --broker 2 --timestamps
+```
+
+Repeat the dump until it includes `during-restart` at offset 1000.
+
+#### What survives a restart
+
+Each broker keeps a separate log for each replica under `<data-dir>/broker-<id>/v1.<base32-topic>/<partition>.log` and rebuilds its read cache from those files on startup. Set `--data-dir` to choose a different storage root or `--in-memory` to keep records only for the lifetime of the process.
+
+The broker appends newline-delimited JSON records and leaves normal record flushing to the OS. An acknowledgment may precede the disk flush, so an OS crash or power loss can lose acknowledged records. A failed write can leave a complete record on disk, which can make its outcome uncertain.
+
+Recovery truncates an incomplete final line. Invalid complete records or nonsequential offsets stop startup. Persistent brokers also checkpoint leader high watermarks about every five seconds and at orderly shutdown. In fixed-leader mode the checkpointed prefix becomes visible after the controller confirms leadership. Fresh follower reports can then advance visibility further.
+
+#### If the controller restarts
+
+The controller keeps its metadata in memory. For a fixed-leader cluster, restart the brokers with their original IDs and data directories to register fresh sessions. Once the same brokers are online, recreate the topics with their original partition counts and replication factors. Resume consumers with `--from` if you saved their offsets.
+
+Brokers send a heartbeat every second. The controller marks a broker offline after five seconds without a valid heartbeat and excludes it from new placements. Existing assignments remain in metadata. Inspect current broker status with `curl http://127.0.0.1:9090/brokers/status`.
+
+#### Try leader election
+
+Stop the previous cluster before reusing its ports. Repeat the startup steps in a fresh working directory and start the new controller with `--leader-election`. The flag applies to new topics.
+
+```sh
+./minikafka controller --listen 127.0.0.1:9090 --leader-election
+```
+
+Once the brokers are ready, create a replicated topic, commit a record, and find the leader.
+
+```sh
+./minikafka topic create failover-check --partitions 1 --replication-factor 3
+./minikafka produce failover-check --value before-failover --acks=all
+./minikafka describe
+```
+
+A leader renews a serving lease and asks the controller to approve increases to the high watermark. A leader whose lease expires stops accepting writes.
+
+Stop the leader shown by `describe`. After the controller detects the outage and the lease hold period ends, it can promote an online assigned replica that proves it has the committed prefix. Promotion advances the leader epoch, discards uncommitted tails, and brings divergent followers back in line. The partition stays unavailable until a replica qualifies.
+
+`describe` reports the stopped broker as unreachable and still prints the partition table. Once the `failover-check` row shows a new `BROKER` with a high watermark of 1, run `./minikafka consume failover-check` to read the record you committed before the outage.
+
+This recovery path depends on the running controller retaining leases and approved watermarks in memory. Preserve the broker data directories if the controller loses that state.
+
+When you're finished, stop the clients and servers with Ctrl-C. Keep the working directory if you want to inspect or reuse the broker logs.
+
+## Browser playground
+
+Run `./minikafka dashboard --playground` from the working directory and open `http://127.0.0.1:8080`. Select **Start traffic**, then **Cut link** on a follower to see pending records accumulate. Select **Heal link** to watch the follower catch up. The playground starts a dedicated local cluster with temporary storage. Stop the dashboard to end that cluster.
+
+To inspect a manual cluster while it is running, use `./minikafka dashboard --controller 127.0.0.1:9090`.
+
+### Request paths and source
+
+The CLI and dashboard get metadata from the controller and then send record requests to brokers. The control and record paths use HTTP/JSON.
+
+| Request | Destination and purpose |
 | --- | --- |
-| Healthy distribution | Six partitions on three brokers; ordered offsets and rejection of unowned partitions |
-| Network delay | Selected fetches delayed by 1 second exceed the 250 ms client deadline; healthy partitions remain usable |
-| Connection failure | A connection closes before forwarding a produce; other brokers continue operating |
-| Lost response | An append succeeds but its reply is dropped; the client reports an unknown outcome without retrying |
-| Broker crash/restart | A real broker process receives `SIGKILL`; healthy partitions continue, and explicit restart/reassignment exposes lost data |
-| Clock disagreement | Simulated record clocks disagree or move backward while partition offsets remain ordered |
+| `POST /topics` and `GET /metadata` | The controller creates topics and returns partition placement. |
+| `POST /brokers` and `POST /brokers/heartbeat` | Brokers register with the controller and report liveness. |
+| `POST /partitions` | The controller sends a broker its partition assignment. |
+| `POST /produce` and `GET /fetch` | The leader accepts appends and serves the committed prefix. |
+| `GET /replica-fetch` | The leader sends records to a follower from its reported log end. |
+| `GET /state` and `GET /local-fetch` | An inspector reads broker state or a local replica, including its pending records. |
+| `POST /leadership` | A broker reports leadership progress to the controller when leader election is enabled. |
 
-The shell script launches the memory-mode experiments; Go code injects network faults and controls process crashes. Separate persistence tests verify record recovery after `SIGKILL` and orderly shutdown. A process crash leaves the OS page cache alive, so these tests do not simulate power loss. Clock simulation changes record timestamps, not the OS clock or timeout timers.
+- Read the record storage and replication code. [Broker](internal/broker)
+- Follow broker registration, partition placement, and election. [Controller](internal/controller)
+- Trace producer routing and consumer offsets. [Client](internal/client)
+- See how requests reach the core types. [HTTP transport](internal/transport)
+- Read the assertions and process setup for the terminal demo. [Experiments](internal/experiment)
 
-An assigned follower pulls up to 128 records per fetch, immediately requesting the next batch while behind in fixed-leader mode. It polls again after 100 ms when caught up or after a failed fetch. A persistent follower resumes from its recovered log-end offset. In fixed-leader mode, a leader outage pauses production and replication for that partition. Clearing a network fault allows subsequent requests to succeed. A persistent broker recovers its saved records; an in-memory broker cannot. The controller is also a single in-memory process.
-
-Ordering exists only within a partition. There is no global record order, and timestamps do not establish one. Consumer positions are local and volatile; no groups or committed offsets exist yet. A lost response may hide a successful append, so retrying a produce manually can create duplicates. Exactly-once delivery is not promised.
 
 ### Interactive web playground
 
@@ -282,19 +267,3 @@ go test ./...
 go test -race ./...
 go vet ./...
 ```
-
-The default tests include real HTTP requests and separate-process failure scenarios. The race suite also builds race-instrumented child binaries. For a shorter run:
-
-```sh
-go test -short ./...
-```
-
-Short mode skips subprocess scenarios but still needs local sockets for HTTP tests. If an environment blocks the default Go caches, set `GOCACHE` and `GOMODCACHE` to writable temporary directories. Tests and demos require permission to bind loopback ports. Race detection checks exercised memory access; the integration assertions check distributed behavior.
-
-## Further documentation
-
-- [Technical breakdown](breakdown.md): concepts, implementation details, protocol, and source/test reading guide.
-- [Experiment guide](docs/demo.md): fault controls, expected observations, and recovery limitations.
-- [Project plan](PLAN.md): learning roadmap and later failover and consumer-group work.
-- [Progress report](output/pdf/mini-kafka-progress-report.pdf) and [editable source](docs/progress-report.md): the October 31 checkpoint; the screen-recording link is pending.
-- [Diagram sources](docs/diagrams): editable Graphviz DOT diagrams; rendering is optional.
